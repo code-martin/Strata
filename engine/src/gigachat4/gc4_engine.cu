@@ -1951,13 +1951,15 @@ int run(int argc, char** argv) {
         return 0;
     }
 
-    // ---- --serve protocol ----
+    // ---- --serve protocol (100% compatible with Strata serve/server.py) ----
     std::printf("READY %d\n", eng.max_ctx);
     std::fflush(stdout);
     std::mt19937_64 rng(12345);
     std::string line;
     while (std::getline(std::cin, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == "QUIT") break;
+        if (line == "STOP") continue;
         if (line.rfind("GEN ", 0) != 0) continue;
 
         std::istringstream iss(line.substr(4));
@@ -1965,17 +1967,32 @@ int run(int argc, char** argv) {
         strata::qwen35::Sampling samp;
         std::string tok;
         std::vector<int32_t> prompt;
+        bool first_tok = true;
         while (iss >> tok) {
+            if (first_tok && !tok.empty() && std::isdigit((unsigned char) tok[0]) && tok.find(',') == std::string::npos &&
+                tok.find('=') == std::string::npos) {
+                max_new = std::atoi(tok.c_str());
+                first_tok = false;
+                continue;
+            }
+            first_tok = false;
             if (tok.rfind("max_tokens=", 0) == 0) max_new = std::atoi(tok.c_str() + 11);
             else if (tok.rfind("temperature=", 0) == 0) samp.temperature = (float) std::atof(tok.c_str() + 12);
+            else if (tok.rfind("temp=", 0) == 0) samp.temperature = (float) std::atof(tok.c_str() + 5);
             else if (tok.rfind("top_p=", 0) == 0) samp.top_p = (float) std::atof(tok.c_str() + 6);
             else if (tok.rfind("top_k=", 0) == 0) samp.top_k = std::atoi(tok.c_str() + 6);
+            else if (tok.rfind("min_p=", 0) == 0) samp.min_p = (float) std::atof(tok.c_str() + 6);
             else if (tok.rfind("repeat_penalty=", 0) == 0) samp.repeat = (float) std::atof(tok.c_str() + 15);
+            else if (tok.rfind("repeat=", 0) == 0) samp.repeat = (float) std::atof(tok.c_str() + 7);
+            else if (tok.rfind("freq=", 0) == 0) samp.freq = (float) std::atof(tok.c_str() + 5);
+            else if (tok.rfind("present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 8);
             else if (tok.rfind("seed=", 0) == 0) {
                 samp.seed = std::strtoull(tok.c_str() + 5, nullptr, 10);
                 if (samp.seed) rng.seed(samp.seed);
             } else if (tok.rfind("tokens=", 0) == 0) {
                 prompt = parse_ids(tok.c_str() + 7);
+            } else if (tok.find('=') == std::string::npos) {
+                prompt = parse_ids(tok);
             }
         }
         if (prompt.empty()) {
@@ -1990,7 +2007,7 @@ int run(int argc, char** argv) {
             eng, prompt, max_new, samp, rng,
             [&](int32_t t) {
                 if (!pp_sent) {
-                    std::printf("PP %zu %.1f\n", prompt.size(), pp_ms);
+                    std::printf("PP %zu %zu %.1f\n", prompt.size(), prompt.size(), pp_ms);
                     pp_sent = true;
                 }
                 std::printf("T %d\n", t);
