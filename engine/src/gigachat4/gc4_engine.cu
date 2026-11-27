@@ -64,12 +64,60 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 
 constexpr int kMaxT = 8;   // max tokens per verify window (matches native_mmvq ncols <= 8)
 
+enum KvMode {
+    KV_F16 = 0,
+    KV_INT8 = 1,
+    KV_K8V4 = 2,   // absorbed MLA aliases K & V into one c_kv[512] -> stored as shared INT8 (smaller & better than split K8+V4)
+    KV_K4V4 = 3,   // Walsh-Hadamard 32-pt rotated Q4_0 c_kv[512] + INT8 k_rope[64]
+};
+
+__host__ __device__ constexpr size_t kv_row_bytes_for(KvMode m) {
+    return (m == KV_F16) ? 1152 : (m == KV_K4V4 ? 368 : 624);
+}
+
+const char* kv_mode_name(KvMode m) {
+    switch (m) {
+    case KV_F16:  return "f16";
+    case KV_INT8: return "int8";
+    case KV_K8V4: return "k8v4(shared-int8)";
+    case KV_K4V4: return "k4v4";
+    }
+    return "int8";
+}
+
+KvMode parse_kv_mode(const std::string& s) {
+    if (s == "f16" || s == "fp16") return KV_F16;
+    if (s == "int8" || s == "q8_0" || s == "q8" || s == "k8v8") return KV_INT8;
+    if (s == "k8v4") return KV_K8V4;
+    if (s == "k4v4" || s == "q4_0" || s == "q4" || s == "int4") return KV_K4V4;
+    std::fprintf(stderr, "strata-gc4: unknown --kv '%s' (expected f16|int8|k8v4|k4v4)\n", s.c_str());
+    std::exit(1);
+}
+
 // ---- CUDA kernels (all support batched T tokens in [1..kMaxT]) ----
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
     return v;
+}
+
+__device__ __forceinline__ float warp_max_abs(float v) {
+    v = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    return v;
+}
+
+/// Orthonormal 32-point Walsh-Hadamard transform within a warp (H^T = H, H^2 = I).
+__device__ __forceinline__ float warp_wht32(float v) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, stride, 32);
+        v = (lane & stride) ? (other - v) : (v + other);
+    }
+    return v * 0.17677669529663689f;   // 1 / sqrt(32)
 }
 
 __device__ __forceinline__ float block_sum_256(float v) {
@@ -247,11 +295,13 @@ __global__ void k_mul_sigmoid(float* __restrict__ dst, const float* __restrict__
 
 /// Prep & cache for T tokens starting at `pos0`. Grid: (n_heads + 1, T), Block: 256.
 /// If pos < kv_res, writes directly to kv_vram[pos]; else writes to kv_spill_tmp[t] for D2H to pinned RAM.
+template <KvMode M>
 __global__ void k_mla_prep_and_cache(const float* __restrict__ q_full, const float* __restrict__ c_kv,
                                      const float* __restrict__ kv_raw, const float* __restrict__ inv_freq,
                                      float* __restrict__ q_nope, float* __restrict__ q_rot,
-                                     half* __restrict__ kv_vram, half* __restrict__ kv_spill_tmp, int pos0,
+                                     uint8_t* __restrict__ kv_vram, uint8_t* __restrict__ kv_spill_tmp, int pos0,
                                      int kv_res, int n_heads) {
+    __shared__ float sk_rope[64];
     const int b = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -271,17 +321,83 @@ __global__ void k_mla_prep_and_cache(const float* __restrict__ q_full, const flo
             q_rot[((size_t) t * n_heads + b) * 64 + 2 * tid + 1] = x0 * s + x1 * c;
         }
     } else if (b == n_heads) {
-        half* kv_pos = (pos < kv_res) ? (kv_vram + (size_t) pos * 576) : (kv_spill_tmp + (size_t) t * 576);
+        constexpr size_t kRowBytes = kv_row_bytes_for(M);
+        uint8_t* kv_row = (pos < kv_res) ? (kv_vram + (size_t) pos * kRowBytes)
+                                         : (kv_spill_tmp + (size_t) t * kRowBytes);
         const float* ck = c_kv + (size_t) t * 512;
         const float* kr = kv_raw + (size_t) t * 576 + 512;
-        for (int i = tid; i < 512; i += blockDim.x) kv_pos[i] = __float2half(ck[i]);
+
         if (tid < 32) {
             float ang = (float) pos * inv_freq[tid];
             float c = cosf(ang), s = sinf(ang);
             float x0 = kr[2 * tid];
             float x1 = kr[2 * tid + 1];
-            kv_pos[512 + 2 * tid] = __float2half(x0 * c - x1 * s);
-            kv_pos[512 + 2 * tid + 1] = __float2half(x0 * s + x1 * c);
+            sk_rope[2 * tid] = x0 * c - x1 * s;
+            sk_rope[2 * tid + 1] = x0 * s + x1 * c;
+        }
+        __syncthreads();
+
+        float v0 = ck[tid];
+        float v1 = ck[tid + 256];
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        if constexpr (M == KV_F16) {
+            half* dst = reinterpret_cast<half*>(kv_row);
+            dst[tid] = __float2half(v0);
+            dst[tid + 256] = __float2half(v1);
+            if (tid < 64) dst[512 + tid] = __float2half(sk_rope[tid]);
+        } else if constexpr (M == KV_INT8 || M == KV_K8V4) {
+            int8_t* dst = reinterpret_cast<int8_t*>(kv_row);
+            half* sc = reinterpret_cast<half*>(kv_row + 576);
+            float am0 = warp_max_abs(v0);
+            float s0 = (am0 > 0.0f) ? (am0 / 127.0f) : 0.0f;
+            float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+            dst[tid] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v0 * inv0)));
+            if (lane == 0) sc[warp] = __float2half(s0);
+
+            float am1 = warp_max_abs(v1);
+            float s1 = (am1 > 0.0f) ? (am1 / 127.0f) : 0.0f;
+            float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+            dst[tid + 256] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, v1 * inv1)));
+            if (lane == 0) sc[8 + warp] = __float2half(s1);
+
+            if (tid < 64) {
+                float rv = sk_rope[tid];
+                float amr = warp_max_abs(rv);
+                float sr = (amr > 0.0f) ? (amr / 127.0f) : 0.0f;
+                float invr = (sr > 0.0f) ? (1.0f / sr) : 0.0f;
+                dst[512 + tid] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, rv * invr)));
+                if (lane == 0) sc[16 + warp] = __float2half(sr);
+            }
+        } else {   // KV_K4V4: 32-pt Walsh-Hadamard rotated Q4_0 c_kv[512] + INT8 k_rope[64]
+            v0 = warp_wht32(v0);
+            v1 = warp_wht32(v1);
+            half* sc = reinterpret_cast<half*>(kv_row + 320);
+
+            float am0 = warp_max_abs(v0);
+            float s0 = (am0 > 0.0f) ? (am0 / 7.0f) : 0.0f;
+            float inv0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+            int q0 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v0 * inv0)));
+            if (lane == 0) sc[warp] = __float2half(s0);
+
+            float am1 = warp_max_abs(v1);
+            float s1 = (am1 > 0.0f) ? (am1 / 7.0f) : 0.0f;
+            float inv1 = (s1 > 0.0f) ? (1.0f / s1) : 0.0f;
+            int q1 = __float2int_rn(fmaxf(-7.0f, fminf(7.0f, v1 * inv1)));
+            if (lane == 0) sc[8 + warp] = __float2half(s1);
+
+            kv_row[tid] = (uint8_t) (((q1 + 8) << 4) | ((q0 + 8) & 0xF));
+
+            if (tid < 64) {
+                int8_t* dst_r = reinterpret_cast<int8_t*>(kv_row + 256);
+                float rv = sk_rope[tid];
+                float amr = warp_max_abs(rv);
+                float sr = (amr > 0.0f) ? (amr / 127.0f) : 0.0f;
+                float invr = (sr > 0.0f) ? (1.0f / sr) : 0.0f;
+                dst_r[tid] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, rv * invr)));
+                if (lane == 0) sc[16 + warp] = __float2half(sr);
+            }
         }
     }
 }
@@ -315,18 +431,25 @@ __global__ void k_batched_mv_f16(const half* __restrict__ W, const float* __rest
 /// over KV chunk `[chunk_start .. chunk_start + chunk_len)` stored at `kv_chunk`.
 /// Supports streaming across VRAM resident window + DMA-staged pinned RAM chunks via online softmax `(m, l, o_lat)`.
 /// Grid: (n_heads, T), Block: 256.
+template <KvMode M>
 __global__ void k_mla_attn_chunk(const float* __restrict__ q_abs, const float* __restrict__ q_rot,
-                                 const half* __restrict__ kv_chunk, float* __restrict__ o_lat,
+                                 const uint8_t* __restrict__ kv_chunk, float* __restrict__ o_lat,
                                  float* __restrict__ state_m, float* __restrict__ state_l, int pos0, int chunk_start,
                                  int chunk_len, int n_heads, float scale, int init_state, int finalize_state) {
+    constexpr size_t kRowBytes = kv_row_bytes_for(M);
     const int h = blockIdx.x;
     const int tq = blockIdx.y;
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
     const int max_kv_pos = pos0 + tq;   // causal: attend to tk <= pos0 + tq
     const size_t q_off = (size_t) tq * n_heads + h;
-    const float qa0 = q_abs[q_off * 512 + tid];
-    const float qa1 = q_abs[q_off * 512 + tid + 256];
+    float qa0 = q_abs[q_off * 512 + tid];
+    float qa1 = q_abs[q_off * 512 + tid + 256];
     const float qr = (tid < 64) ? q_rot[q_off * 64 + tid] : 0.0f;
+    if constexpr (M == KV_K4V4) {
+        qa0 = warp_wht32(qa0);
+        qa1 = warp_wht32(qa1);
+    }
 
     float m = init_state ? -1e30f : state_m[q_off];
     float l = init_state ? 0.0f : state_l[q_off];
@@ -335,11 +458,30 @@ __global__ void k_mla_attn_chunk(const float* __restrict__ q_abs, const float* _
 
     const int valid_end = min(chunk_len, max_kv_pos - chunk_start + 1);
     for (int tk = 0; tk < valid_end; ++tk) {
-        const half* kv = kv_chunk + (size_t) tk * 576;
-        float k0 = __half2float(kv[tid]);
-        float k1 = __half2float(kv[tid + 256]);
-        float p = qa0 * k0 + qa1 * k1;
-        if (tid < 64) p += qr * __half2float(kv[512 + tid]);
+        const uint8_t* row = kv_chunk + (size_t) tk * kRowBytes;
+        float k0, k1, kr = 0.0f;
+        if constexpr (M == KV_F16) {
+            const half* kv = reinterpret_cast<const half*>(row);
+            k0 = __half2float(kv[tid]);
+            k1 = __half2float(kv[tid + 256]);
+            if (tid < 64) kr = __half2float(kv[512 + tid]);
+        } else if constexpr (M == KV_INT8 || M == KV_K8V4) {
+            const int8_t* kv = reinterpret_cast<const int8_t*>(row);
+            const half* sc = reinterpret_cast<const half*>(row + 576);
+            k0 = (float) kv[tid] * __half2float(sc[warp]);
+            k1 = (float) kv[tid + 256] * __half2float(sc[8 + warp]);
+            if (tid < 64) kr = (float) kv[512 + tid] * __half2float(sc[16 + warp]);
+        } else {   // KV_K4V4
+            const uint8_t b = row[tid];
+            const half* sc = reinterpret_cast<const half*>(row + 320);
+            k0 = (float) ((int) (b & 0xF) - 8) * __half2float(sc[warp]);
+            k1 = (float) ((int) (b >> 4) - 8) * __half2float(sc[8 + warp]);
+            if (tid < 64) {
+                const int8_t* kr_q = reinterpret_cast<const int8_t*>(row + 256);
+                kr = (float) kr_q[tid] * __half2float(sc[16 + warp]);
+            }
+        }
+        float p = qa0 * k0 + qa1 * k1 + qr * kr;
         float s = block_sum_256(p) * scale;
 
         float m_new = fmaxf(m, s);
@@ -353,8 +495,14 @@ __global__ void k_mla_attn_chunk(const float* __restrict__ q_abs, const float* _
 
     if (finalize_state) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-        o_lat[q_off * 512 + tid] = acc0 * inv_l;
-        o_lat[q_off * 512 + tid + 256] = acc1 * inv_l;
+        float out0 = acc0 * inv_l;
+        float out1 = acc1 * inv_l;
+        if constexpr (M == KV_K4V4) {
+            out0 = warp_wht32(out0);
+            out1 = warp_wht32(out1);
+        }
+        o_lat[q_off * 512 + tid] = out0;
+        o_lat[q_off * 512 + tid + 256] = out1;
     } else {
         if (tid == 0) {
             state_m[q_off] = m;
@@ -527,8 +675,8 @@ struct LayerW {
 };
 
 struct KvTier {
-    half* d_vram = nullptr;   // [kv_res, 576] in VRAM
-    half* h_ram = nullptr;    // [max_ctx - kv_res, 576] in pinned host RAM (nullptr if max_ctx <= kv_res)
+    uint8_t* d_vram = nullptr;   // [kv_res * kv_row_bytes] in VRAM
+    uint8_t* h_ram = nullptr;    // [(max_ctx - kv_res) * kv_row_bytes] in pinned host RAM (nullptr if max_ctx <= kv_res)
 };
 
 struct MtpW {
@@ -603,13 +751,15 @@ struct Gc4Engine {
     std::vector<float> captured_hidden; // [n_layers * n_embd] at last prompt token
 
     // Recurrent & 2-tier streaming KV state
+    KvMode kv_mode = KV_INT8;
+    size_t kv_row_bytes = kv_row_bytes_for(KV_INT8);
     int n_gdn = 0, n_mla = 0;
     std::vector<float*> d_conv_hist;   // [n_gdn], 8192 * 3 floats
     std::vector<float*> d_ssm_state;   // [n_gdn], 32 * 128 * 128 floats
     std::vector<KvTier> kv_tiers;      // [n_mla], VRAM [0..kv_res) + pinned RAM [kv_res..max_ctx)
     static constexpr int kKvStageToks = 4096;
-    half* d_kv_stage = nullptr;        // [kKvStageToks, 576] shared VRAM DMA staging buffer (4.5 MiB)
-    half* d_kv_spill_tmp = nullptr;    // [kMaxT, 576] GPU temp for writing tokens >= kv_res
+    uint8_t* d_kv_stage = nullptr;     // [kKvStageToks * kv_row_bytes] shared VRAM DMA staging buffer
+    uint8_t* d_kv_spill_tmp = nullptr; // [kMaxT * kv_row_bytes] GPU temp for writing tokens >= kv_res
     float* d_mla_m = nullptr;          // [kMaxT * n_heads] online softmax running max
     float* d_mla_l = nullptr;          // [kMaxT * n_heads] online softmax running sum
 
@@ -811,16 +961,15 @@ struct Gc4Engine {
     }
 
     void alloc_kv_tier(KvTier& kt) {
-        const size_t row_elems = (size_t) (kv_lora + qk_rope);
-        kt.d_vram = (half*) gpu_alloc((size_t) kv_res * row_elems * sizeof(half));
+        kt.d_vram = (uint8_t*) gpu_alloc((size_t) kv_res * kv_row_bytes);
         if (max_ctx > kv_res) {
-            const size_t ram_bytes = (size_t) (max_ctx - kv_res) * row_elems * sizeof(half);
+            const size_t ram_bytes = (size_t) (max_ctx - kv_res) * kv_row_bytes;
             CK(cudaHostAlloc(&kt.h_ram, ram_bytes, cudaHostAllocDefault));
         }
     }
 
     void load(const std::string& gguf_path, int vram_reserve_mib, int ctx_limit, int kv_resident_limit, int req_spec_k,
-              const std::string& profile_path = "") {
+              KvMode req_kv_mode = KV_INT8, const std::string& profile_path = "") {
         auto t0 = Clock::now();
         CK(cudaStreamCreate(&st));
         CK(cudaStreamCreate(&st_dma));
@@ -829,6 +978,8 @@ struct Gc4Engine {
         CK(cudaEventCreateWithFlags(&ev_dma_free, cudaEventDisableTiming));
         max_ctx = ctx_limit;
         kv_res = std::min(std::max(kv_resident_limit, 1), max_ctx);
+        kv_mode = req_kv_mode;
+        kv_row_bytes = kv_row_bytes_for(kv_mode);
         spec_k = std::min(std::max(req_spec_k, 0), kMaxT - 1);
         load_profile_file(profile_path);
 
@@ -939,11 +1090,11 @@ struct Gc4Engine {
         }
         kv_tiers.resize(n_mla);
         for (int i = 0; i < n_mla; ++i) alloc_kv_tier(kv_tiers[i]);
-        d_kv_spill_tmp = (half*) gpu_alloc((size_t) kMaxT * (kv_lora + qk_rope) * sizeof(half));
+        d_kv_spill_tmp = (uint8_t*) gpu_alloc((size_t) kMaxT * kv_row_bytes);
         d_mla_m = (float*) gpu_alloc((size_t) kMaxT * n_heads * sizeof(float));
         d_mla_l = (float*) gpu_alloc((size_t) kMaxT * n_heads * sizeof(float));
         if (max_ctx > kv_res) {
-            d_kv_stage = (half*) gpu_alloc((size_t) kKvStageToks * (kv_lora + qk_rope) * sizeof(half));
+            d_kv_stage = (uint8_t*) gpu_alloc((size_t) kKvStageToks * kv_row_bytes);
         }
         reset_state();
 
@@ -1108,9 +1259,10 @@ struct Gc4Engine {
 
         CK(cudaMemGetInfo(&free_vram, &total_vram));
         std::fprintf(stderr,
-                     "strata-gc4: loaded %s in %.1f s | experts: %d VRAM + %d RAM (pcie_frac=%.2f DMA) | MTP=%s(spec=%d) | KV %d/%d tok (VRAM/total) | free VRAM %.0f MiB\n",
+                     "strata-gc4: loaded %s in %.1f s | experts: %d VRAM + %d RAM (pcie_frac=%.2f DMA) | MTP=%s(spec=%d) | KV=%s %d/%d tok (%zu B/tok/l) | free VRAM %.0f MiB\n",
                      gguf_path.c_str(), ms_since(t0) / 1000.0, total_vram_exps, total_host_exps, pcie_frac,
-                     mtp.loaded ? "on" : "off", spec_k, kv_res, max_ctx, (double) free_vram / (1024.0 * 1024.0));
+                     mtp.loaded ? "on" : "off", spec_k, kv_mode_name(kv_mode), kv_res, max_ctx, kv_row_bytes,
+                     (double) free_vram / (1024.0 * 1024.0));
     }
 
     void load_control_vector(const std::string& path, float scale, int mode, int first, int last) {
@@ -1164,9 +1316,48 @@ struct Gc4Engine {
         }
     }
 
+    void dispatch_mla_prep(const KvTier& kv, int T, int pos0) {
+        dim3 g(n_heads + 1, T);
+        switch (kv_mode) {
+        case KV_F16:
+            k_mla_prep_and_cache<KV_F16><<<g, 256, 0, st>>>(d_q_full, d_c_kv, d_kv_raw, d_inv_freq, d_q_nope, d_q_rot,
+                                                            kv.d_vram, d_kv_spill_tmp, pos0, kv_res, n_heads);
+            break;
+        case KV_K4V4:
+            k_mla_prep_and_cache<KV_K4V4><<<g, 256, 0, st>>>(d_q_full, d_c_kv, d_kv_raw, d_inv_freq, d_q_nope, d_q_rot,
+                                                             kv.d_vram, d_kv_spill_tmp, pos0, kv_res, n_heads);
+            break;
+        default:   // KV_INT8, KV_K8V4
+            k_mla_prep_and_cache<KV_INT8><<<g, 256, 0, st>>>(d_q_full, d_c_kv, d_kv_raw, d_inv_freq, d_q_nope, d_q_rot,
+                                                             kv.d_vram, d_kv_spill_tmp, pos0, kv_res, n_heads);
+            break;
+        }
+    }
+
+    void dispatch_mla_attn(const uint8_t* kv_chunk, int T, int pos0, int chunk_start, int chunk_len, int init_state,
+                           int finalize_state) {
+        dim3 g(n_heads, T);
+        switch (kv_mode) {
+        case KV_F16:
+            k_mla_attn_chunk<KV_F16><<<g, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_o_lat, d_mla_m, d_mla_l, pos0,
+                                                        chunk_start, chunk_len, n_heads, attn_scale, init_state,
+                                                        finalize_state);
+            break;
+        case KV_K4V4:
+            k_mla_attn_chunk<KV_K4V4><<<g, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_o_lat, d_mla_m, d_mla_l, pos0,
+                                                         chunk_start, chunk_len, n_heads, attn_scale, init_state,
+                                                         finalize_state);
+            break;
+        default:   // KV_INT8, KV_K8V4
+            k_mla_attn_chunk<KV_INT8><<<g, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_o_lat, d_mla_m, d_mla_l, pos0,
+                                                         chunk_start, chunk_len, n_heads, attn_scale, init_state,
+                                                         finalize_state);
+            break;
+        }
+    }
+
     /// Run one MLA block with 2-tier KV streaming (VRAM window [0..kv_res) + pinned RAM DMA tail [kv_res..max_ctx)).
     void run_mla_block(const LayerW& L, const KvTier& kv, float* x_buf, int T, int pos0) {
-        const size_t row_elems = (size_t) (kv_lora + qk_rope);
         k_gated_norm<<<T, 256, 0, st>>>(x_buf, L.attn_norm.w, L.attn_norm.gate_up, L.attn_norm.gate_down, d_h, n_embd,
                                         n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
         K::native_quantize_q8_1(d_h, d_q8, n_embd, T, st);
@@ -1184,17 +1375,16 @@ struct Gc4Engine {
                                         kv_lora, kv_lora + qk_rope, kv_lora, norm_rank, rms_eps, norm_gate_weight,
                                         alpha_kv);
 
-        k_mla_prep_and_cache<<<dim3(n_heads + 1, T), 256, 0, st>>>(d_q_full, d_c_kv, d_kv_raw, d_inv_freq, d_q_nope,
-                                                                   d_q_rot, kv.d_vram, d_kv_spill_tmp, pos0, kv_res,
-                                                                   n_heads);
+        dispatch_mla_prep(kv, T, pos0);
 
         // Spill any tokens with pos >= kv_res from d_kv_spill_tmp into pinned RAM (async D2H)
         if (pos0 + T > kv_res && kv.h_ram) {
             const int t_start = std::max(0, kv_res - pos0);
             const int n_spill = T - t_start;
             const int ram_pos = (pos0 + t_start) - kv_res;
-            CK(cudaMemcpyAsync(kv.h_ram + (size_t) ram_pos * row_elems, d_kv_spill_tmp + (size_t) t_start * row_elems,
-                               (size_t) n_spill * row_elems * sizeof(half), cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(kv.h_ram + (size_t) ram_pos * kv_row_bytes,
+                               d_kv_spill_tmp + (size_t) t_start * kv_row_bytes, (size_t) n_spill * kv_row_bytes,
+                               cudaMemcpyDeviceToHost, st));
         }
 
         k_batched_mv_f16<<<dim3(n_heads, (kv_lora + 7) / 8, T), 256, 0, st>>>(L.k_b_f16, d_q_nope, d_q_abs, n_heads,
@@ -1203,20 +1393,16 @@ struct Gc4Engine {
         const int kv_len = pos0 + T;
         if (kv_len <= kv_res) {
             // Fast path: 100% resident in VRAM, single launch!
-            k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, kv.d_vram, d_o_lat, d_mla_m, d_mla_l,
-                                                               pos0, 0, kv_len, n_heads, attn_scale, 1, 1);
+            dispatch_mla_attn(kv.d_vram, T, pos0, 0, kv_len, 1, 1);
         } else {
             // Streaming path: VRAM resident window [0..kv_res) + DMA-staged pinned RAM chunks [kv_res..kv_len)
-            k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, kv.d_vram, d_o_lat, d_mla_m, d_mla_l,
-                                                               pos0, 0, kv_res, n_heads, attn_scale, 1, 0);
+            dispatch_mla_attn(kv.d_vram, T, pos0, 0, kv_res, 1, 0);
             for (int off = kv_res; off < kv_len; off += kKvStageToks) {
                 const int cnt = std::min(kKvStageToks, kv_len - off);
                 const int is_last = (off + cnt >= kv_len) ? 1 : 0;
-                CK(cudaMemcpyAsync(d_kv_stage, kv.h_ram + (size_t) (off - kv_res) * row_elems,
-                                   (size_t) cnt * row_elems * sizeof(half), cudaMemcpyHostToDevice, st));
-                k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, d_kv_stage, d_o_lat, d_mla_m,
-                                                                   d_mla_l, pos0, off, cnt, n_heads, attn_scale, 0,
-                                                                   is_last);
+                CK(cudaMemcpyAsync(d_kv_stage, kv.h_ram + (size_t) (off - kv_res) * kv_row_bytes,
+                                   (size_t) cnt * kv_row_bytes, cudaMemcpyHostToDevice, st));
+                dispatch_mla_attn(d_kv_stage, T, pos0, off, cnt, 0, is_last);
             }
         }
 
@@ -1816,6 +2002,7 @@ int run(int argc, char** argv) {
     int max_tokens = 64;
     int max_ctx = 131072;
     int kv_resident = 16384;
+    KvMode kv_mode = KV_INT8;
     int vram_reserve_mib = 960;
     int spec_k = 2;
     float temp = 0.0f;
@@ -1832,6 +2019,7 @@ int run(int argc, char** argv) {
         else if ((a == "--n" || a == "-n") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-context" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--kv-resident" && i + 1 < argc) kv_resident = std::atoi(argv[++i]);
+        else if (a == "--kv" && i + 1 < argc) kv_mode = parse_kv_mode(argv[++i]);
         else if (a == "--vram-reserve-mib" && i + 1 < argc) vram_reserve_mib = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temp = (float) std::atof(argv[++i]);
         else if (a == "--pcie-frac" && i + 1 < argc) pcie_frac = (float) std::atof(argv[++i]);
@@ -1862,13 +2050,13 @@ int run(int argc, char** argv) {
     }
 
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--tokens IDS --n N | --serve] [--control-vector-scaled FILE:SCALE] [--cvec-mode project|add] [--control-vector-layer-range A B] [--prompts-file F --dump-hidden-mean OUT.bin]\n");
+        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--kv f16|int8|k8v4|k4v4] [--tokens IDS --n N | --serve] [--control-vector-scaled FILE:SCALE] [--cvec-mode project|add] [--control-vector-layer-range A B] [--prompts-file F --dump-hidden-mean OUT.bin]\n");
         return 1;
     }
 
     Gc4Engine eng;
     eng.pcie_frac = pcie_frac;
-    eng.load(model_path, vram_reserve_mib, max_ctx, kv_resident, spec_k, profile_load);
+    eng.load(model_path, vram_reserve_mib, max_ctx, kv_resident, spec_k, kv_mode, profile_load);
     if (!cvec_path.empty()) {
         eng.load_control_vector(cvec_path, cvec_scale, cvec_mode, cvec_first, cvec_last);
     }
