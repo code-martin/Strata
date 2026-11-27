@@ -133,6 +133,31 @@ __global__ void k_add_vec(float* __restrict__ dst, const float* __restrict__ src
     if (i < n) dst[i] += src[i];
 }
 
+/// Control vector on residual stream `x [T, D]` (grid.x = T, block.x = 256).
+/// mode 0 (project): x <- x - scale * (x . v1) * v1  [- scale * (x . v2) * v2 if v2 != nullptr]
+/// mode 1 (add):     x <- x + scale * v1
+__global__ void k_cvec_apply(float* __restrict__ x, const float* __restrict__ v1, const float* __restrict__ v2,
+                             int D, float scale, int mode) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* xt = x + (size_t) t * D;
+    if (mode == 1) {
+        for (int i = tid; i < D; i += blockDim.x) xt[i] += scale * v1[i];
+        return;
+    }
+    float dot1 = 0.0f;
+    for (int i = tid; i < D; i += blockDim.x) dot1 += xt[i] * v1[i];
+    dot1 = block_sum_256(dot1) * scale;
+    if (v2) {
+        float dot2 = 0.0f;
+        for (int i = tid; i < D; i += blockDim.x) dot2 += xt[i] * v2[i];
+        dot2 = block_sum_256(dot2) * scale;
+        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * v1[i] + dot2 * v2[i];
+    } else {
+        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * v1[i];
+    }
+}
+
 __global__ void k_gdn_ab(const float* __restrict__ alpha, const float* __restrict__ beta_raw,
                          const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
                          float* __restrict__ gate, float* __restrict__ beta, int h_v) {
@@ -565,6 +590,17 @@ struct Gc4Engine {
 
     std::vector<LayerW> layers;
     MtpW mtp;
+
+    // Control vector (Strata-compatible GGUF `direction.<l>` + optional 2D `direction2.<l>`)
+    int cvec_mode = 0;           // 0 = project, 1 = add
+    int cvec_first = 1, cvec_last = 31;
+    float cvec_scale = 0.0f;
+    std::vector<float*> d_cvec1; // [n_layers]
+    std::vector<float*> d_cvec2; // [n_layers] (optional 2nd orthonormal basis vector)
+
+    // Hidden-state capture for --dump-hidden-mean
+    bool capture_hidden = false;
+    std::vector<float> captured_hidden; // [n_layers * n_embd] at last prompt token
 
     // Recurrent & 2-tier streaming KV state
     int n_gdn = 0, n_mla = 0;
@@ -1077,6 +1113,40 @@ struct Gc4Engine {
                      mtp.loaded ? "on" : "off", spec_k, kv_res, max_ctx, (double) free_vram / (1024.0 * 1024.0));
     }
 
+    void load_control_vector(const std::string& path, float scale, int mode, int first, int last) {
+        if (path.empty() || scale == 0.0f) return;
+        strata::GgufFile f(path);
+        cvec_mode = mode;
+        cvec_scale = scale;
+        cvec_first = std::max(0, first);
+        cvec_last = std::min(n_layers - 1, last);
+        d_cvec1.assign(n_layers, nullptr);
+        d_cvec2.assign(n_layers, nullptr);
+        int n1 = 0, n2 = 0;
+        for (int l = cvec_first; l <= cvec_last; ++l) {
+            auto load_dir = [&](const std::string& name) -> float* {
+                const auto* t = f.find(name);
+                if (!t || t->type != 0 || (int) t->elements() != n_embd) return nullptr;
+                std::vector<float> v(n_embd);
+                std::memcpy(v.data(), f.tensor_data(*t), (size_t) n_embd * sizeof(float));
+                if (mode == 0) {
+                    double nrm = 0.0;
+                    for (float x : v) nrm += (double) x * x;
+                    if (nrm < 1e-12) return nullptr;
+                    float inv = (float) (1.0 / std::sqrt(nrm));
+                    for (float& x : v) x *= inv;
+                }
+                float* d = (float*) gpu_alloc((size_t) n_embd * sizeof(float));
+                CK(cudaMemcpy(d, v.data(), (size_t) n_embd * sizeof(float), cudaMemcpyHostToDevice));
+                return d;
+            };
+            if ((d_cvec1[l] = load_dir("direction." + std::to_string(l))) != nullptr) ++n1;
+            if ((d_cvec2[l] = load_dir("direction2." + std::to_string(l))) != nullptr) ++n2;
+        }
+        std::fprintf(stderr, "strata-gc4: control vector %s (mode=%s, scale=%.2f, layers %d..%d, %d 1D + %d 2D steered)\n",
+                     path.c_str(), mode == 0 ? "project" : "add", scale, cvec_first, cvec_last, n1, n2);
+    }
+
     void reset_state() {
         for (int i = 0; i < n_gdn; ++i) {
             CK(cudaMemsetAsync(d_conv_hist[i], 0, 8192 * 3 * sizeof(float), st));
@@ -1455,6 +1525,16 @@ struct Gc4Engine {
                                             L.post_ffw_norm.gate_down, d_out, n_embd, n_embd, n_embd, norm_rank,
                                             rms_eps, norm_gate_weight, 1.0f);
             k_add_vec<<<(T * n_embd) / 256, 256, 0, st>>>(d_x, d_out, T * n_embd);
+
+            // Control vector hook (right after layer l's residual write, matching Strata's cvec_apply)
+            if (l < (int) d_cvec1.size() && d_cvec1[l] != nullptr) {
+                k_cvec_apply<<<T, 256, 0, st>>>(d_x, d_cvec1[l], d_cvec2[l], n_embd, cvec_scale, cvec_mode);
+            }
+            if (capture_hidden && need_logits) {
+                CK(cudaMemcpyAsync(captured_hidden.data() + (size_t) l * n_embd,
+                                   d_x + (size_t) (T - 1) * n_embd, (size_t) n_embd * sizeof(float),
+                                   cudaMemcpyDeviceToHost, st));
+            }
         }
 
         // Save pre-output-norm hidden states for MTP drafting
@@ -1727,6 +1807,12 @@ int run(int argc, char** argv) {
     std::string model_path;
     std::string tokens_arg;
     std::string profile_load, profile_save;
+    std::string cvec_path;
+    float cvec_scale = 0.0f;
+    int cvec_mode = 0;   // 0 = project, 1 = add
+    int cvec_first = 8, cvec_last = 30;
+    std::string dump_hidden_file;
+    std::string prompts_file;
     int max_tokens = 64;
     int max_ctx = 131072;
     int kv_resident = 16384;
@@ -1741,6 +1827,8 @@ int run(int argc, char** argv) {
         std::string a = argv[i];
         if ((a == "--model" || a == "--native" || a == "-m") && i + 1 < argc) model_path = argv[++i];
         else if (a == "--tokens" && i + 1 < argc) tokens_arg = argv[++i];
+        else if (a == "--prompts-file" && i + 1 < argc) prompts_file = argv[++i];
+        else if (a == "--dump-hidden-mean" && i + 1 < argc) dump_hidden_file = argv[++i];
         else if ((a == "--n" || a == "-n") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-context" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
         else if (a == "--kv-resident" && i + 1 < argc) kv_resident = std::atoi(argv[++i]);
@@ -1750,18 +1838,74 @@ int run(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--expert-profile" && i + 1 < argc) profile_load = argv[++i];
         else if (a == "--expert-profile-save" && i + 1 < argc) profile_save = argv[++i];
-        else if (a == "--serve") serve = true;
+        else if (a == "--control-vector" && i + 1 < argc) {
+            cvec_path = argv[++i];
+            cvec_scale = 1.0f;
+        } else if (a == "--control-vector-scaled" && i + 1 < argc) {
+            std::string s = argv[++i];
+            size_t col = s.rfind(':');
+            if (col != std::string::npos) {
+                cvec_path = s.substr(0, col);
+                cvec_scale = (float) std::atof(s.c_str() + col + 1);
+            } else {
+                cvec_path = s;
+                cvec_scale = 1.0f;
+            }
+        } else if (a == "--cvec-mode" && i + 1 < argc) {
+            std::string m = argv[++i];
+            cvec_mode = (m == "add") ? 1 : 0;
+        } else if (a == "--control-vector-layer-range" && i + 2 < argc) {
+            cvec_first = std::atoi(argv[++i]);
+            cvec_last = std::atoi(argv[++i]);
+        } else if (a == "--serve") serve = true;
         else if (a == "--profile") profile = true;
     }
 
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--tokens IDS --n N | --serve] [--spec 2] [--pcie-frac 0.45] [--max-context 131072] [--kv-resident 16384] [--vram-reserve-mib 960]\n");
+        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--tokens IDS --n N | --serve] [--control-vector-scaled FILE:SCALE] [--cvec-mode project|add] [--control-vector-layer-range A B] [--prompts-file F --dump-hidden-mean OUT.bin]\n");
         return 1;
     }
 
     Gc4Engine eng;
     eng.pcie_frac = pcie_frac;
     eng.load(model_path, vram_reserve_mib, max_ctx, kv_resident, spec_k, profile_load);
+    if (!cvec_path.empty()) {
+        eng.load_control_vector(cvec_path, cvec_scale, cvec_mode, cvec_first, cvec_last);
+    }
+
+    // Batch hidden-state mean extractor: reads 1 comma-separated prompt per line from --prompts-file,
+    // writes [n_layers][n_embd] float32 mean hidden state at last prompt token to --dump-hidden-mean.
+    if (!dump_hidden_file.empty() && !prompts_file.empty()) {
+        eng.capture_hidden = true;
+        eng.captured_hidden.assign((size_t) eng.n_layers * eng.n_embd, 0.0f);
+        std::vector<double> mean_acc((size_t) eng.n_layers * eng.n_embd, 0.0);
+        int count = 0;
+        FILE* fp = std::fopen(prompts_file.c_str(), "r");
+        if (!fp) { std::fprintf(stderr, "strata-gc4: cannot open %s\n", prompts_file.c_str()); return 1; }
+        char buf[65536];
+        while (std::fgets(buf, sizeof(buf), fp)) {
+            auto prompt = parse_ids(buf);
+            if (prompt.empty()) continue;
+            eng.reset_state();
+            const int n_p = (int) prompt.size();
+            for (int i = 0; i < n_p; i += kMaxT) {
+                int chunk = std::min(kMaxT, n_p - i);
+                bool is_last = (i + chunk == n_p);
+                eng.forward_tokens(prompt.data() + i, chunk, i, is_last, false);
+            }
+            for (size_t j = 0; j < mean_acc.size(); ++j) mean_acc[j] += (double) eng.captured_hidden[j];
+            ++count;
+        }
+        std::fclose(fp);
+        std::vector<float> out_f32(mean_acc.size());
+        for (size_t j = 0; j < mean_acc.size(); ++j) out_f32[j] = (count > 0) ? (float) (mean_acc[j] / count) : 0.0f;
+        FILE* out = std::fopen(dump_hidden_file.c_str(), "wb");
+        std::fwrite(out_f32.data(), sizeof(float), out_f32.size(), out);
+        std::fclose(out);
+        std::fprintf(stderr, "strata-gc4: dumped mean hidden states (%d prompts, %dx%d) to %s\n",
+                     count, eng.n_layers, eng.n_embd, dump_hidden_file.c_str());
+        return 0;
+    }
 
     if (!serve) {
         auto prompt = parse_ids(tokens_arg);
