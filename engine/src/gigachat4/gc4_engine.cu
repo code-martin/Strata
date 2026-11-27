@@ -221,10 +221,12 @@ __global__ void k_mul_sigmoid(float* __restrict__ dst, const float* __restrict__
 }
 
 /// Prep & cache for T tokens starting at `pos0`. Grid: (n_heads + 1, T), Block: 256.
+/// If pos < kv_res, writes directly to kv_vram[pos]; else writes to kv_spill_tmp[t] for D2H to pinned RAM.
 __global__ void k_mla_prep_and_cache(const float* __restrict__ q_full, const float* __restrict__ c_kv,
                                      const float* __restrict__ kv_raw, const float* __restrict__ inv_freq,
                                      float* __restrict__ q_nope, float* __restrict__ q_rot,
-                                     half* __restrict__ kv_cache, int pos0, int n_heads) {
+                                     half* __restrict__ kv_vram, half* __restrict__ kv_spill_tmp, int pos0,
+                                     int kv_res, int n_heads) {
     const int b = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -244,7 +246,7 @@ __global__ void k_mla_prep_and_cache(const float* __restrict__ q_full, const flo
             q_rot[((size_t) t * n_heads + b) * 64 + 2 * tid + 1] = x0 * s + x1 * c;
         }
     } else if (b == n_heads) {
-        half* kv_pos = kv_cache + (size_t) pos * 576;
+        half* kv_pos = (pos < kv_res) ? (kv_vram + (size_t) pos * 576) : (kv_spill_tmp + (size_t) t * 576);
         const float* ck = c_kv + (size_t) t * 512;
         const float* kr = kv_raw + (size_t) t * 576 + 512;
         for (int i = tid; i < 512; i += blockDim.x) kv_pos[i] = __float2half(ck[i]);
@@ -284,27 +286,31 @@ __global__ void k_batched_mv_f16(const half* __restrict__ W, const float* __rest
     if (lane == 0) y[((size_t) t * H + h) * N + row] = acc;
 }
 
-/// Causal absorbed MLA attention for T query tokens at positions [pos0 .. pos0 + T - 1].
+/// Chunked causal absorbed MLA attention for T query tokens at positions [pos0 .. pos0 + T - 1]
+/// over KV chunk `[chunk_start .. chunk_start + chunk_len)` stored at `kv_chunk`.
+/// Supports streaming across VRAM resident window + DMA-staged pinned RAM chunks via online softmax `(m, l, o_lat)`.
 /// Grid: (n_heads, T), Block: 256.
-__global__ void k_mla_attn(const float* __restrict__ q_abs, const float* __restrict__ q_rot,
-                           const half* __restrict__ kv_cache, float* __restrict__ o_lat, int pos0, int n_heads,
-                           float scale) {
+__global__ void k_mla_attn_chunk(const float* __restrict__ q_abs, const float* __restrict__ q_rot,
+                                 const half* __restrict__ kv_chunk, float* __restrict__ o_lat,
+                                 float* __restrict__ state_m, float* __restrict__ state_l, int pos0, int chunk_start,
+                                 int chunk_len, int n_heads, float scale, int init_state, int finalize_state) {
     const int h = blockIdx.x;
     const int tq = blockIdx.y;
     const int tid = threadIdx.x;
-    const int kv_len = pos0 + tq + 1;
+    const int max_kv_pos = pos0 + tq;   // causal: attend to tk <= pos0 + tq
     const size_t q_off = (size_t) tq * n_heads + h;
     const float qa0 = q_abs[q_off * 512 + tid];
     const float qa1 = q_abs[q_off * 512 + tid + 256];
     const float qr = (tid < 64) ? q_rot[q_off * 64 + tid] : 0.0f;
 
-    float m = -1e30f;
-    float l = 0.0f;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    float m = init_state ? -1e30f : state_m[q_off];
+    float l = init_state ? 0.0f : state_l[q_off];
+    float acc0 = init_state ? 0.0f : o_lat[q_off * 512 + tid];
+    float acc1 = init_state ? 0.0f : o_lat[q_off * 512 + tid + 256];
 
-    for (int tk = 0; tk < kv_len; ++tk) {
-        const half* kv = kv_cache + (size_t) tk * 576;
+    const int valid_end = min(chunk_len, max_kv_pos - chunk_start + 1);
+    for (int tk = 0; tk < valid_end; ++tk) {
+        const half* kv = kv_chunk + (size_t) tk * 576;
         float k0 = __half2float(kv[tid]);
         float k1 = __half2float(kv[tid + 256]);
         float p = qa0 * k0 + qa1 * k1;
@@ -320,9 +326,18 @@ __global__ void k_mla_attn(const float* __restrict__ q_abs, const float* __restr
         m = m_new;
     }
 
-    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-    o_lat[q_off * 512 + tid] = acc0 * inv_l;
-    o_lat[q_off * 512 + tid + 256] = acc1 * inv_l;
+    if (finalize_state) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        o_lat[q_off * 512 + tid] = acc0 * inv_l;
+        o_lat[q_off * 512 + tid + 256] = acc1 * inv_l;
+    } else {
+        if (tid == 0) {
+            state_m[q_off] = m;
+            state_l[q_off] = l;
+        }
+        o_lat[q_off * 512 + tid] = acc0;
+        o_lat[q_off * 512 + tid + 256] = acc1;
+    }
 }
 
 /// GigaChat4 router for T tokens: Grid = T, Block = 256.
@@ -486,13 +501,18 @@ struct LayerW {
     std::vector<const uint8_t*> host_ptrs;
 };
 
+struct KvTier {
+    half* d_vram = nullptr;   // [kv_res, 576] in VRAM
+    half* h_ram = nullptr;    // [max_ctx - kv_res, 576] in pinned host RAM (nullptr if max_ctx <= kv_res)
+};
+
 struct MtpW {
     bool loaded = false;
     GatedNormW enorm, hnorm, shared_head_norm;
     DevTensor eh_proj;
     DevTensor shared_head_head;
     LayerW blk;          // blk.32 (MLA + dense 8192 FFN)
-    half* d_kv = nullptr;
+    KvTier kv;
 };
 
 struct Gc4Engine {
@@ -514,10 +534,10 @@ struct Gc4Engine {
     int gdn_hv = 32;
     int gdn_dk = 128;
     int gdn_dv = 128;
-    int max_ctx = 16384;
+    int max_ctx = 131072;
+    int kv_res = 16384;
     int eos_id = 2;
     int spec_k = 0;
-    int mtp_mode = 0;   // bit0: +1 pos, bit1: [h,e] instead of [e,h]
 
     float rms_eps = 1e-6f;
     float norm_gate_weight = 2.0f;
@@ -546,11 +566,16 @@ struct Gc4Engine {
     std::vector<LayerW> layers;
     MtpW mtp;
 
-    // Recurrent & KV state
+    // Recurrent & 2-tier streaming KV state
     int n_gdn = 0, n_mla = 0;
     std::vector<float*> d_conv_hist;   // [n_gdn], 8192 * 3 floats
     std::vector<float*> d_ssm_state;   // [n_gdn], 32 * 128 * 128 floats
-    std::vector<half*> d_kv_cache;     // [n_mla], max_ctx * 576 halfs
+    std::vector<KvTier> kv_tiers;      // [n_mla], VRAM [0..kv_res) + pinned RAM [kv_res..max_ctx)
+    static constexpr int kKvStageToks = 4096;
+    half* d_kv_stage = nullptr;        // [kKvStageToks, 576] shared VRAM DMA staging buffer (4.5 MiB)
+    half* d_kv_spill_tmp = nullptr;    // [kMaxT, 576] GPU temp for writing tokens >= kv_res
+    float* d_mla_m = nullptr;          // [kMaxT * n_heads] online softmax running max
+    float* d_mla_l = nullptr;          // [kMaxT * n_heads] online softmax running sum
 
     // GDN rollback snapshots for MTP speculative decoding (only allocated when spec_k > 0)
     // snap_conv[slot * n_gdn + g], snap_ssm[slot * n_gdn + g], for slot in 0..spec_k-1
@@ -749,7 +774,16 @@ struct Gc4Engine {
         L.attn_output = upload_tensor(f, p + "attn_output.weight");
     }
 
-    void load(const std::string& gguf_path, int vram_reserve_mib, int ctx_limit, int req_spec_k,
+    void alloc_kv_tier(KvTier& kt) {
+        const size_t row_elems = (size_t) (kv_lora + qk_rope);
+        kt.d_vram = (half*) gpu_alloc((size_t) kv_res * row_elems * sizeof(half));
+        if (max_ctx > kv_res) {
+            const size_t ram_bytes = (size_t) (max_ctx - kv_res) * row_elems * sizeof(half);
+            CK(cudaHostAlloc(&kt.h_ram, ram_bytes, cudaHostAllocDefault));
+        }
+    }
+
+    void load(const std::string& gguf_path, int vram_reserve_mib, int ctx_limit, int kv_resident_limit, int req_spec_k,
               const std::string& profile_path = "") {
         auto t0 = Clock::now();
         CK(cudaStreamCreate(&st));
@@ -758,6 +792,7 @@ struct Gc4Engine {
         CK(cudaEventCreateWithFlags(&ev_dma, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_dma_free, cudaEventDisableTiming));
         max_ctx = ctx_limit;
+        kv_res = std::min(std::max(kv_resident_limit, 1), max_ctx);
         spec_k = std::min(std::max(req_spec_k, 0), kMaxT - 1);
         load_profile_file(profile_path);
 
@@ -842,7 +877,7 @@ struct Gc4Engine {
             mtp.blk.ffn_gate = upload_tensor(f, p + "ffn_gate.weight");
             mtp.blk.ffn_up = upload_tensor(f, p + "ffn_up.weight");
             mtp.blk.ffn_down = upload_tensor(f, p + "ffn_down.weight");
-            mtp.d_kv = (half*) gpu_alloc((size_t) max_ctx * (kv_lora + qk_rope) * sizeof(half));
+            alloc_kv_tier(mtp.kv);
             mtp.loaded = true;
         } else {
             spec_k = 0;
@@ -866,9 +901,13 @@ struct Gc4Engine {
                 }
             }
         }
-        d_kv_cache.resize(n_mla);
-        for (int i = 0; i < n_mla; ++i) {
-            d_kv_cache[i] = (half*) gpu_alloc((size_t) max_ctx * (kv_lora + qk_rope) * sizeof(half));
+        kv_tiers.resize(n_mla);
+        for (int i = 0; i < n_mla; ++i) alloc_kv_tier(kv_tiers[i]);
+        d_kv_spill_tmp = (half*) gpu_alloc((size_t) kMaxT * (kv_lora + qk_rope) * sizeof(half));
+        d_mla_m = (float*) gpu_alloc((size_t) kMaxT * n_heads * sizeof(float));
+        d_mla_l = (float*) gpu_alloc((size_t) kMaxT * n_heads * sizeof(float));
+        if (max_ctx > kv_res) {
+            d_kv_stage = (half*) gpu_alloc((size_t) kKvStageToks * (kv_lora + qk_rope) * sizeof(half));
         }
         reset_state();
 
@@ -1033,9 +1072,9 @@ struct Gc4Engine {
 
         CK(cudaMemGetInfo(&free_vram, &total_vram));
         std::fprintf(stderr,
-                     "strata-gc4: loaded %s in %.1f s | experts: %d VRAM + %d RAM (pcie_frac=%.2f DMA) | MTP=%s(spec=%d) | KV %d tok | free VRAM %.0f MiB\n",
+                     "strata-gc4: loaded %s in %.1f s | experts: %d VRAM + %d RAM (pcie_frac=%.2f DMA) | MTP=%s(spec=%d) | KV %d/%d tok (VRAM/total) | free VRAM %.0f MiB\n",
                      gguf_path.c_str(), ms_since(t0) / 1000.0, total_vram_exps, total_host_exps, pcie_frac,
-                     mtp.loaded ? "on" : "off", spec_k, max_ctx, (double) free_vram / (1024.0 * 1024.0));
+                     mtp.loaded ? "on" : "off", spec_k, kv_res, max_ctx, (double) free_vram / (1024.0 * 1024.0));
     }
 
     void reset_state() {
@@ -1055,8 +1094,9 @@ struct Gc4Engine {
         }
     }
 
-    /// Run one MLA + dense FFN block (used by both main MLA layers and blk.32 MTP).
-    void run_mla_block(const LayerW& L, half* kv_cache, float* x_buf, int T, int pos0) {
+    /// Run one MLA block with 2-tier KV streaming (VRAM window [0..kv_res) + pinned RAM DMA tail [kv_res..max_ctx)).
+    void run_mla_block(const LayerW& L, const KvTier& kv, float* x_buf, int T, int pos0) {
+        const size_t row_elems = (size_t) (kv_lora + qk_rope);
         k_gated_norm<<<T, 256, 0, st>>>(x_buf, L.attn_norm.w, L.attn_norm.gate_up, L.attn_norm.gate_down, d_h, n_embd,
                                         n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
         K::native_quantize_q8_1(d_h, d_q8, n_embd, T, st);
@@ -1075,11 +1115,41 @@ struct Gc4Engine {
                                         alpha_kv);
 
         k_mla_prep_and_cache<<<dim3(n_heads + 1, T), 256, 0, st>>>(d_q_full, d_c_kv, d_kv_raw, d_inv_freq, d_q_nope,
-                                                                   d_q_rot, kv_cache, pos0, n_heads);
+                                                                   d_q_rot, kv.d_vram, d_kv_spill_tmp, pos0, kv_res,
+                                                                   n_heads);
+
+        // Spill any tokens with pos >= kv_res from d_kv_spill_tmp into pinned RAM (async D2H)
+        if (pos0 + T > kv_res && kv.h_ram) {
+            const int t_start = std::max(0, kv_res - pos0);
+            const int n_spill = T - t_start;
+            const int ram_pos = (pos0 + t_start) - kv_res;
+            CK(cudaMemcpyAsync(kv.h_ram + (size_t) ram_pos * row_elems, d_kv_spill_tmp + (size_t) t_start * row_elems,
+                               (size_t) n_spill * row_elems * sizeof(half), cudaMemcpyDeviceToHost, st));
+        }
 
         k_batched_mv_f16<<<dim3(n_heads, (kv_lora + 7) / 8, T), 256, 0, st>>>(L.k_b_f16, d_q_nope, d_q_abs, n_heads,
                                                                               qk_nope, kv_lora);
-        k_mla_attn<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, kv_cache, d_o_lat, pos0, n_heads, attn_scale);
+
+        const int kv_len = pos0 + T;
+        if (kv_len <= kv_res) {
+            // Fast path: 100% resident in VRAM, single launch!
+            k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, kv.d_vram, d_o_lat, d_mla_m, d_mla_l,
+                                                               pos0, 0, kv_len, n_heads, attn_scale, 1, 1);
+        } else {
+            // Streaming path: VRAM resident window [0..kv_res) + DMA-staged pinned RAM chunks [kv_res..kv_len)
+            k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, kv.d_vram, d_o_lat, d_mla_m, d_mla_l,
+                                                               pos0, 0, kv_res, n_heads, attn_scale, 1, 0);
+            for (int off = kv_res; off < kv_len; off += kKvStageToks) {
+                const int cnt = std::min(kKvStageToks, kv_len - off);
+                const int is_last = (off + cnt >= kv_len) ? 1 : 0;
+                CK(cudaMemcpyAsync(d_kv_stage, kv.h_ram + (size_t) (off - kv_res) * row_elems,
+                                   (size_t) cnt * row_elems * sizeof(half), cudaMemcpyHostToDevice, st));
+                k_mla_attn_chunk<<<dim3(n_heads, T), 256, 0, st>>>(d_q_abs, d_q_rot, d_kv_stage, d_o_lat, d_mla_m,
+                                                                   d_mla_l, pos0, off, cnt, n_heads, attn_scale, 0,
+                                                                   is_last);
+            }
+        }
+
         k_batched_mv_f16<<<dim3(n_heads, (v_dim + 7) / 8, T), 256, 0, st>>>(L.v_b_f16, d_o_lat, d_gdn_y, n_heads,
                                                                             kv_lora, v_dim);
 
@@ -1135,7 +1205,7 @@ struct Gc4Engine {
                                                 rms_eps, norm_gate_weight, 1.0f);
                 k_add_vec<<<(T * n_embd) / 256, 256, 0, st>>>(d_x, d_out, T * n_embd);
             } else {
-                run_mla_block(L, d_kv_cache[L.mla_idx], d_x, T, pos0);
+                run_mla_block(L, kv_tiers[L.mla_idx], d_x, T, pos0);
             }
             if (profile) {
                 CK(cudaStreamSynchronize(st));
@@ -1416,18 +1486,16 @@ struct Gc4Engine {
         CK(cudaMemcpyAsync(d_toks, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st));
         K::iq_embed_rows(tok_embd.type, tok_embd.ptr, embd_row_bytes, d_toks, 1, n_embd, d_h, st);
 
-        // concat([enorm(e), hnorm(h)]) or ([hnorm(h), enorm(e)]) -> d_mtp_eh [5120] -> eh_proj -> d_h_out [2560]
-        float* e_dst = (mtp_mode & 2) ? (d_mtp_eh + n_embd) : d_mtp_eh;
-        float* h_dst = (mtp_mode & 2) ? d_mtp_eh : (d_mtp_eh + n_embd);
-        k_gated_norm<<<1, 256, 0, st>>>(d_h, mtp.enorm.w, mtp.enorm.gate_up, mtp.enorm.gate_down, e_dst, n_embd,
+        // concat([enorm(e), hnorm(h)]) -> d_mtp_eh [5120] -> eh_proj -> d_h_out [2560]
+        k_gated_norm<<<1, 256, 0, st>>>(d_h, mtp.enorm.w, mtp.enorm.gate_up, mtp.enorm.gate_down, d_mtp_eh, n_embd,
                                         n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
-        k_gated_norm<<<1, 256, 0, st>>>(d_h_in, mtp.hnorm.w, mtp.hnorm.gate_up, mtp.hnorm.gate_down, h_dst,
+        k_gated_norm<<<1, 256, 0, st>>>(d_h_in, mtp.hnorm.w, mtp.hnorm.gate_up, mtp.hnorm.gate_down, d_mtp_eh + n_embd,
                                         n_embd, n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
         K::native_quantize_q8_1(d_mtp_eh, d_q8, 2 * n_embd, 1, st);
         mmvq_dispatch(mtp.eh_proj.type, mtp.eh_proj.ptr, d_q8, d_h_out, 2 * n_embd, n_embd, 1, st);
 
         // blk.32 MLA + dense 8192 FFN
-        run_mla_block(mtp.blk, mtp.d_kv, d_h_out, 1, pos + (mtp_mode & 1));
+        run_mla_block(mtp.blk, mtp.kv, d_h_out, 1, pos);
 
         k_gated_norm<<<1, 256, 0, st>>>(d_h_out, mtp.blk.ffn_norm.w, mtp.blk.ffn_norm.gate_up,
                                         mtp.blk.ffn_norm.gate_down, d_h, n_embd, n_embd, n_embd, norm_rank, rms_eps,
@@ -1507,6 +1575,10 @@ struct Gc4Engine {
 
     ~Gc4Engine() {
         for (void* p : gpu_allocs) cudaFree(p);
+        for (auto& kt : kv_tiers) {
+            if (kt.h_ram) cudaFreeHost(kt.h_ram);
+        }
+        if (mtp.kv.h_ram) cudaFreeHost(mtp.kv.h_ram);
         for (auto& s : host_expert_slabs) {
             if (s.second) cudaFreeHost(s.first);
             else delete[] s.first;
@@ -1656,7 +1728,8 @@ int run(int argc, char** argv) {
     std::string tokens_arg;
     std::string profile_load, profile_save;
     int max_tokens = 64;
-    int max_ctx = 16384;
+    int max_ctx = 131072;
+    int kv_resident = 16384;
     int vram_reserve_mib = 960;
     int spec_k = 2;
     float temp = 0.0f;
@@ -1670,6 +1743,7 @@ int run(int argc, char** argv) {
         else if (a == "--tokens" && i + 1 < argc) tokens_arg = argv[++i];
         else if ((a == "--n" || a == "-n") && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
         else if (a == "--max-context" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
+        else if (a == "--kv-resident" && i + 1 < argc) kv_resident = std::atoi(argv[++i]);
         else if (a == "--vram-reserve-mib" && i + 1 < argc) vram_reserve_mib = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc) temp = (float) std::atof(argv[++i]);
         else if (a == "--pcie-frac" && i + 1 < argc) pcie_frac = (float) std::atof(argv[++i]);
@@ -1681,13 +1755,13 @@ int run(int argc, char** argv) {
     }
 
     if (model_path.empty()) {
-        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--tokens IDS --n N | --serve] [--spec 3] [--pcie-frac 0.45] [--max-context N] [--vram-reserve-mib N]\n");
+        std::fprintf(stderr, "Usage: strata-gc4 --model PATH.gguf [--tokens IDS --n N | --serve] [--spec 2] [--pcie-frac 0.45] [--max-context 131072] [--kv-resident 16384] [--vram-reserve-mib 960]\n");
         return 1;
     }
 
     Gc4Engine eng;
     eng.pcie_frac = pcie_frac;
-    eng.load(model_path, vram_reserve_mib, max_ctx, spec_k, profile_load);
+    eng.load(model_path, vram_reserve_mib, max_ctx, kv_resident, spec_k, profile_load);
 
     if (!serve) {
         auto prompt = parse_ids(tokens_arg);
