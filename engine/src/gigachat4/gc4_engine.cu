@@ -4247,7 +4247,9 @@ int run(int argc, char** argv) {
                     std::printf("PP %zu %zu %.1f\n", prompt.size(), prompt.size(), pp_ms);
                     pp_sent = true;
                 }
-                std::printf("T %d\n", t);
+                if (t != eng.eos_id) {
+                    std::printf("T %d\n", t);
+                }
                 std::fflush(stdout);
             },
             pp_ms, tg_ms);
