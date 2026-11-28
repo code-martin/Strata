@@ -4220,9 +4220,13 @@ int run(int argc, char** argv) {
             else if (tok.rfind("top_k=", 0) == 0) samp.top_k = std::atoi(tok.c_str() + 6);
             else if (tok.rfind("min_p=", 0) == 0) samp.min_p = (float) std::atof(tok.c_str() + 6);
             else if (tok.rfind("repeat_penalty=", 0) == 0) samp.repeat = (float) std::atof(tok.c_str() + 15);
+            else if (tok.rfind("penalty_repeat=", 0) == 0) samp.repeat = (float) std::atof(tok.c_str() + 15);
             else if (tok.rfind("repeat=", 0) == 0) samp.repeat = (float) std::atof(tok.c_str() + 7);
+            else if (tok.rfind("penalty_freq=", 0) == 0) samp.freq = (float) std::atof(tok.c_str() + 13);
             else if (tok.rfind("freq=", 0) == 0) samp.freq = (float) std::atof(tok.c_str() + 5);
+            else if (tok.rfind("penalty_present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 16);
             else if (tok.rfind("present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 8);
+            else if (tok.rfind("penalty_last_n=", 0) == 0) samp.last_n = std::atoi(tok.c_str() + 15);
             else if (tok.rfind("seed=", 0) == 0) {
                 samp.seed = std::strtoull(tok.c_str() + 5, nullptr, 10);
                 if (samp.seed) rng.seed(samp.seed);
@@ -4233,27 +4237,36 @@ int run(int argc, char** argv) {
             }
         }
         if (prompt.empty()) {
-            std::printf("DONE 0 0\n");
+            std::printf("DONE 0 0 0.0 0.0 stop 0 0 0\n");
             std::fflush(stdout);
             continue;
         }
 
         double pp_ms = 0, tg_ms = 0;
         bool pp_sent = false;
-        int n_gen = run_generation(
+        bool hit_eos = false;
+        int emitted_n = 0;
+        const int64_t acc0 = eng.prof_drafts_accepted;
+        const int64_t off0 = eng.prof_drafts_proposed;
+        run_generation(
             eng, prompt, max_new, samp, rng,
             [&](int32_t t) {
                 if (!pp_sent) {
                     std::printf("PP %zu %zu %.1f\n", prompt.size(), prompt.size(), pp_ms);
                     pp_sent = true;
                 }
-                if (t != eng.eos_id) {
+                if (t == eng.eos_id) {
+                    hit_eos = true;
+                } else {
+                    ++emitted_n;
                     std::printf("T %d\n", t);
                 }
                 std::fflush(stdout);
             },
             pp_ms, tg_ms);
-        std::printf("DONE %d %.1f\n", n_gen, tg_ms);
+        const char* finish_str = hit_eos ? "stop" : "length";
+        std::printf("DONE %d %zu %.1f %.1f %s %lld %lld 0\n", emitted_n, prompt.size(), pp_ms, tg_ms, finish_str,
+                    (long long) (eng.prof_drafts_accepted - acc0), (long long) (eng.prof_drafts_proposed - off0));
         std::fflush(stdout);
     }
     eng.save_profile_file(profile_save);
