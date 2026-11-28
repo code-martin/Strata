@@ -1793,6 +1793,7 @@ struct Gc4Engine {
     int cvec_mode = 0;           // 0 = project, 1 = add
     int cvec_first = 1, cvec_last = 31;
     float cvec_scale = 0.0f;
+    bool cvec_active = true;     // per-request switch (`cvec=0|1` on the GEN line); false = the stock model
     std::vector<float*> d_cvec1; // [n_layers]
     std::vector<float*> d_cvec2; // [n_layers] (optional 2nd orthonormal basis vector)
 
@@ -2565,6 +2566,19 @@ struct Gc4Engine {
                      path.c_str(), mode == 0 ? "project" : "add", scale, cvec_first, cvec_last, n1, n2);
     }
 
+    /// Turn the control vector on/off for the next request. The verify CUDA Graphs bake the choice in, so a change drops them
+    /// (they are re-captured lazily on the next speculative window).
+    void set_cvec_active(bool on) {
+        if (on == cvec_active) return;
+        CK(cudaStreamSynchronize(st));
+        for (auto* v : {&g_gdn_verify, &g_moe_router, &g_moe_shexp, &g_post_ffn}) {
+            for (auto g : *v) if (g) cudaGraphExecDestroy(g);
+            v->clear();
+        }
+        graphs_captured = false;
+        cvec_active = on;
+    }
+
     void reset_state() {
         for (int i = 0; i < n_gdn; ++i) {
             CK(cudaMemsetAsync(d_conv_hist[i], 0, 8192 * 3 * sizeof(float), st));
@@ -3050,7 +3064,7 @@ struct Gc4Engine {
         k_gated_norm<<<T, 256, 0, st>>>(d_out, L.post_ffw_norm.w, L.post_ffw_norm.gate_up, L.post_ffw_norm.gate_down,
                                         d_out, n_embd, n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
         k_add_vec<<<(T * n_embd) / 256, 256, 0, st>>>(d_x, d_out, T * n_embd);
-        if (l < (int) d_cvec1.size() && d_cvec1[l] != nullptr) {
+        if (cvec_active && l < (int) d_cvec1.size() && d_cvec1[l] != nullptr) {
             k_cvec_apply<<<T, 256, 0, st>>>(d_x, d_cvec1[l], d_cvec2[l], n_embd, cvec_scale, cvec_mode);
         }
         if (dflash2.loaded && (l == 1 || l == 8 || l == 15 || l == 22 || l == 29)) {
@@ -4189,6 +4203,8 @@ int run(int argc, char** argv) {
     }
 
     // ---- --serve protocol (100% compatible with Strata serve/server.py) ----
+    // INFO cvec=1 tells the Strata server (and UI) a control vector is loaded, which shows the on/off switch
+    if (!eng.d_cvec1.empty()) std::printf("INFO cvec=1\n");
     std::printf("READY %d\n", eng.max_ctx);
     std::fflush(stdout);
     std::mt19937_64 rng(12345);
@@ -4204,6 +4220,7 @@ int run(int argc, char** argv) {
         strata::qwen35::Sampling samp;
         std::string tok;
         std::vector<int32_t> prompt;
+        bool req_cvec = true;   // absent = on (server's projection_key contract)
         bool first_tok = true;
         while (iss >> tok) {
             if (first_tok && !tok.empty() && std::isdigit((unsigned char) tok[0]) && tok.find(',') == std::string::npos &&
@@ -4227,6 +4244,7 @@ int run(int argc, char** argv) {
             else if (tok.rfind("penalty_present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 16);
             else if (tok.rfind("present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 8);
             else if (tok.rfind("penalty_last_n=", 0) == 0) samp.last_n = std::atoi(tok.c_str() + 15);
+            else if (tok.rfind("cvec=", 0) == 0) req_cvec = std::atoi(tok.c_str() + 5) != 0;
             else if (tok.rfind("seed=", 0) == 0) {
                 samp.seed = std::strtoull(tok.c_str() + 5, nullptr, 10);
                 if (samp.seed) rng.seed(samp.seed);
@@ -4245,6 +4263,7 @@ int run(int argc, char** argv) {
         double pp_ms = 0, tg_ms = 0;
         bool pp_sent = false;
         bool hit_eos = false;
+        if (!eng.d_cvec1.empty()) eng.set_cvec_active(req_cvec);
         int emitted_n = 0;
         const int64_t acc0 = eng.prof_drafts_accepted;
         const int64_t off0 = eng.prof_drafts_proposed;
