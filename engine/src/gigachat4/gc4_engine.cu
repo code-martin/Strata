@@ -4255,12 +4255,9 @@ int run(int argc, char** argv) {
                     std::printf("PP %zu %zu %.1f\n", prompt.size(), prompt.size(), pp_ms);
                     pp_sent = true;
                 }
-                if (t == eng.eos_id) {
-                    hit_eos = true;
-                } else {
-                    ++emitted_n;
-                    std::printf("T %d\n", t);
-                }
+                if (t == eng.eos_id) hit_eos = true;
+                else ++emitted_n;
+                std::printf("T %d\n", t);   // the server's stop_ids (eos) ends the reply on it and hides it
                 std::fflush(stdout);
             },
             pp_ms, tg_ms);
