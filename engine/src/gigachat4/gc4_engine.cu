@@ -189,11 +189,13 @@ __global__ void k_add_vec(float* __restrict__ dst, const float* __restrict__ src
     if (i < n) dst[i] += src[i];
 }
 
-/// Control vector on residual stream `x [T, D]` (grid.x = T, block.x = 256).
+/// Control vector on residual stream `x [T, D]` (grid.x = T, block.x = 256), reading scale from device memory.
 /// mode 0 (project): x <- x - scale * (x . v1) * v1  [- scale * (x . v2) * v2 if v2 != nullptr]
 /// mode 1 (add):     x <- x + scale * v1
 __global__ void k_cvec_apply(float* __restrict__ x, const float* __restrict__ v1, const float* __restrict__ v2,
-                             int D, float scale, int mode) {
+                             int D, const float* __restrict__ scale_ptr, int mode) {
+    const float scale = *scale_ptr;
+    if (scale <= 0.0f) return;
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     float* xt = x + (size_t) t * D;
@@ -1364,6 +1366,142 @@ __global__ void k_mla_attn_split(const float* __restrict__ q_abs, const float* _
     split_o[sp_off * 512 + tid + 256] = acc1;
 }
 
+/// Multi-query Split-K parallel MLA attention for 2 <= T <= kMaxT over long KV chunks (>= 512 tok):
+/// reads and dequantizes each KV row ONCE across all T speculative verify tokens -> ~6-8x less KV bandwidth!
+/// Grid: (n_heads, 1, n_splits), Block: 256.
+template <KvMode M>
+__global__ void __launch_bounds__(256) k_mla_attn_split_qt(
+    const float* __restrict__ q_abs, const float* __restrict__ q_rot, const uint8_t* __restrict__ kv_chunk,
+    float* __restrict__ split_o, float* __restrict__ split_m, float* __restrict__ split_l, int pos0, int chunk_start,
+    int chunk_len, int n_heads, int T, float scale, int n_splits, int noncausal) {
+    constexpr size_t kRowBytes = kv_row_bytes_for(M);
+    __shared__ half sm_q[kMaxT][576];
+    __shared__ float sm_dot[kMaxT][8];
+    __shared__ float sm_m[kMaxT], sm_l[kMaxT], sm_eold[kMaxT], sm_es[kMaxT];
+
+    const int h = blockIdx.x;
+    const int sp = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int max_kv_all = noncausal ? (pos0 + T - 1) : (pos0 + T - 1);
+    const int valid_end = min(chunk_len, max_kv_all - chunk_start + 1);
+    const int per = (chunk_len + n_splits - 1) / n_splits;
+    const int tk0 = sp * per;
+    const int tk1 = min(tk0 + per, valid_end);
+
+    if (tk0 >= tk1) {
+        if (tid < T) {
+            const size_t sp_off = ((size_t) tid * n_heads + h) * (size_t) n_splits + (size_t) sp;
+            split_m[sp_off] = -1e30f;
+            split_l[sp_off] = 0.0f;
+        }
+        return;
+    }
+
+    for (int q = 0; q < T; ++q) {
+        const size_t q_off = (size_t) q * n_heads + h;
+        float qa0 = q_abs[q_off * 512 + tid];
+        float qa1 = q_abs[q_off * 512 + tid + 256];
+        if constexpr (M == KV_K4V4) {
+            qa0 = warp_wht32(qa0);
+            qa1 = warp_wht32(qa1);
+        }
+        sm_q[q][tid] = __float2half(qa0);
+        sm_q[q][tid + 256] = __float2half(qa1);
+        if (tid < 64) sm_q[q][512 + tid] = __float2half(q_rot[q_off * 64 + tid]);
+    }
+    if (tid < T) {
+        sm_m[tid] = -1e30f;
+        sm_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc0[kMaxT], acc1[kMaxT];
+#pragma unroll
+    for (int q = 0; q < kMaxT; ++q) {
+        acc0[q] = 0.0f;
+        acc1[q] = 0.0f;
+    }
+
+    for (int tk = tk0; tk < tk1; ++tk) {
+        const uint8_t* row = kv_chunk + (size_t) tk * kRowBytes;
+        float k0, k1, kr = 0.0f;
+        if constexpr (M == KV_F16) {
+            const half* kv = reinterpret_cast<const half*>(row);
+            k0 = __half2float(kv[tid]);
+            k1 = __half2float(kv[tid + 256]);
+            if (tid < 64) kr = __half2float(kv[512 + tid]);
+        } else if constexpr (M == KV_INT8 || M == KV_K8V4) {
+            const int8_t* kv = reinterpret_cast<const int8_t*>(row);
+            const half* sc = reinterpret_cast<const half*>(row + 576);
+            k0 = (float) kv[tid] * __half2float(sc[warp]);
+            k1 = (float) kv[tid + 256] * __half2float(sc[8 + warp]);
+            if (tid < 64) kr = (float) kv[512 + tid] * __half2float(sc[16 + warp]);
+        } else {   // KV_K4V4
+            const uint8_t b = row[tid];
+            const half* sc = reinterpret_cast<const half*>(row + 320);
+            k0 = (float) ((int) (b & 0xF) - 8) * __half2float(sc[warp]);
+            k1 = (float) ((int) (b >> 4) - 8) * __half2float(sc[8 + warp]);
+            if (tid < 64) {
+                const int8_t* kr_q = reinterpret_cast<const int8_t*>(row + 256);
+                kr = (float) kr_q[tid] * __half2float(sc[16 + warp]);
+            }
+        }
+
+        for (int q = 0; q < T; ++q) {
+            float p = fmaf(__half2float(sm_q[q][tid]), k0, __half2float(sm_q[q][tid + 256]) * k1);
+            if (tid < 64) p = fmaf(__half2float(sm_q[q][512 + tid]), kr, p);
+            p = warp_sum(p);
+            if (lane == 0) sm_dot[q][warp] = p;
+        }
+        __syncthreads();
+
+        const int kv_pos = chunk_start + tk;
+        if (tid < T) {
+            const int q = tid;
+            if (noncausal || kv_pos <= pos0 + q) {
+                float s = (sm_dot[q][0] + sm_dot[q][1] + sm_dot[q][2] + sm_dot[q][3] +
+                           sm_dot[q][4] + sm_dot[q][5] + sm_dot[q][6] + sm_dot[q][7]) * scale;
+                float m_old = sm_m[q];
+                float m_new = fmaxf(m_old, s);
+                float e_old = __expf(m_old - m_new);
+                float e_s = __expf(s - m_new);
+                sm_m[q] = m_new;
+                sm_l[q] = sm_l[q] * e_old + e_s;
+                sm_eold[q] = e_old;
+                sm_es[q] = e_s;
+            } else {
+                sm_eold[q] = 1.0f;
+                sm_es[q] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int q = 0; q < kMaxT; ++q) {
+            if (q < T) {
+                const float e_old = sm_eold[q];
+                const float e_s = sm_es[q];
+                acc0[q] = fmaf(acc0[q], e_old, e_s * k0);
+                acc1[q] = fmaf(acc1[q], e_old, e_s * k1);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int q = 0; q < T; ++q) {
+        const size_t sp_off = ((size_t) q * n_heads + h) * (size_t) n_splits + (size_t) sp;
+        if (tid == 0) {
+            split_m[sp_off] = sm_m[q];
+            split_l[sp_off] = sm_l[q];
+        }
+        split_o[sp_off * 512 + tid] = acc0[q];
+        split_o[sp_off * 512 + tid + 256] = acc1[q];
+    }
+}
+
 /// Merge `n_splits` online-softmax partials into `(state_m, state_l, o_lat)`. Grid: (n_heads, T), Block: 256.
 template <KvMode M>
 __global__ void k_mla_split_combine(const float* __restrict__ split_o, const float* __restrict__ split_m,
@@ -1790,12 +1928,26 @@ struct Gc4Engine {
     Dflash2W dflash2;
 
     // Control vector (Strata-compatible GGUF `direction.<l>` + optional 2D `direction2.<l>`)
-    int cvec_mode = 0;           // 0 = project, 1 = add
+    int cvec_mode = 0;            // 0 = project, 1 = add
     int cvec_first = 1, cvec_last = 31;
-    float cvec_scale = 0.0f;
-    bool cvec_active = true;     // per-request switch (`cvec=0|1` on the GEN line); false = the stock model
-    std::vector<float*> d_cvec1; // [n_layers]
-    std::vector<float*> d_cvec2; // [n_layers] (optional 2nd orthonormal basis vector)
+    float cvec_base_scale = 0.0f; // base scale from CLI (--control-vector-scaled)
+    float cvec_scale = 0.0f;      // active effective scale = cvec_base_scale * frac
+    float* d_cvec_scale = nullptr;// device float read directly by k_cvec_apply (CUDA Graph-safe!)
+    std::vector<float*> d_cvec1;  // [n_layers]
+    std::vector<float*> d_cvec2;  // [n_layers] (optional 2nd orthonormal basis vector)
+
+    // Multi-turn pinned host GDN prefix cache + live KV token ledger
+    struct GdnCheckpoint {
+        int pos = 0;
+        uint64_t stamp = 0;
+        std::vector<int32_t> toks;
+        float* h_conv = nullptr;   // pinned [n_gdn * 8192 * 3]
+        float* h_ssm = nullptr;    // pinned [n_gdn * gdn_hv * gdn_dk * gdn_dv]
+    };
+    static constexpr int kMaxCkpts = 6;
+    std::vector<GdnCheckpoint> ckpts;
+    std::vector<int32_t> kv_toks;
+    uint64_t ckpt_clock = 0;
 
     // Hidden-state capture for --dump-hidden-mean
     bool capture_hidden = false;
@@ -2536,7 +2688,10 @@ struct Gc4Engine {
         if (path.empty() || scale == 0.0f) return;
         strata::GgufFile f(path);
         cvec_mode = mode;
+        cvec_base_scale = scale;
         cvec_scale = scale;
+        if (!d_cvec_scale) d_cvec_scale = (float*) gpu_alloc(sizeof(float));
+        CK(cudaMemcpy(d_cvec_scale, &cvec_scale, sizeof(float), cudaMemcpyHostToDevice));
         cvec_first = std::max(0, first);
         cvec_last = std::min(n_layers - 1, last);
         d_cvec1.assign(n_layers, nullptr);
@@ -2566,17 +2721,94 @@ struct Gc4Engine {
                      path.c_str(), mode == 0 ? "project" : "add", scale, cvec_first, cvec_last, n1, n2);
     }
 
-    /// Turn the control vector on/off for the next request. The verify CUDA Graphs bake the choice in, so a change drops them
-    /// (they are re-captured lazily on the next speculative window).
-    void set_cvec_active(bool on) {
-        if (on == cvec_active) return;
-        CK(cudaStreamSynchronize(st));
-        for (auto* v : {&g_gdn_verify, &g_moe_router, &g_moe_shexp, &g_post_ffn}) {
-            for (auto g : *v) if (g) cudaGraphExecDestroy(g);
-            v->clear();
+    void clear_prefix_cache() {
+        kv_toks.clear();
+        for (auto& c : ckpts) c.pos = 0;
+    }
+
+    /// Set continuous control-vector strength in [0.0..1.0]. Updates a single device float -> CUDA Graphs stay valid!
+    void set_cvec_frac(float frac) {
+        frac = std::min(1.0f, std::max(0.0f, frac));
+        const float target = cvec_base_scale * frac;
+        if (std::fabs(target - cvec_scale) <= 1e-6f) return;
+        cvec_scale = target;
+        if (d_cvec_scale) {
+            CK(cudaMemcpyAsync(d_cvec_scale, &cvec_scale, sizeof(float), cudaMemcpyHostToDevice, st));
         }
-        graphs_captured = false;
-        cvec_active = on;
+        clear_prefix_cache();
+    }
+
+    void save_checkpoint(const std::vector<int32_t>& seq, int pos) {
+        if (pos <= 0 || pos > (int) seq.size() || mtp.loaded) return;
+        if ((int) ckpts.size() < kMaxCkpts) ckpts.resize(kMaxCkpts);
+        int slot = -1;
+        for (int i = 0; i < kMaxCkpts; ++i) {
+            if (ckpts[i].pos == pos) { slot = i; break; }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < kMaxCkpts; ++i) {
+                if (ckpts[i].pos == 0) { slot = i; break; }
+            }
+        }
+        if (slot < 0) {
+            slot = 0;
+            for (int i = 1; i < kMaxCkpts; ++i) {
+                if (ckpts[i].stamp < ckpts[slot].stamp) slot = i;
+            }
+        }
+        auto& C = ckpts[slot];
+        const size_t conv_floats = 8192ULL * 3ULL;
+        const size_t ssm_floats = (size_t) gdn_hv * gdn_dk * gdn_dv;
+        if (!C.h_conv) {
+            CK(cudaMallocHost(&C.h_conv, (size_t) n_gdn * conv_floats * sizeof(float)));
+            CK(cudaMallocHost(&C.h_ssm, (size_t) n_gdn * ssm_floats * sizeof(float)));
+        }
+        for (int g = 0; g < n_gdn; ++g) {
+            CK(cudaMemcpyAsync(C.h_conv + (size_t) g * conv_floats, d_conv_hist[g], conv_floats * sizeof(float),
+                               cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(C.h_ssm + (size_t) g * ssm_floats, d_ssm_state[g], ssm_floats * sizeof(float),
+                               cudaMemcpyDeviceToHost, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        C.toks.assign(seq.begin(), seq.begin() + pos);
+        C.pos = pos;
+        C.stamp = ++ckpt_clock;
+    }
+
+    int try_restore_prefix(const std::vector<int32_t>& prompt) {
+        if (mtp.loaded || ckpts.empty() || prompt.size() < 2) {
+            reset_state();
+            kv_toks.clear();
+            return 0;
+        }
+        int best_idx = -1, best_pos = 0;
+        for (int i = 0; i < (int) ckpts.size(); ++i) {
+            const auto& C = ckpts[i];
+            if (C.pos <= best_pos || C.pos >= (int) prompt.size() || C.pos > (int) kv_toks.size()) continue;
+            if (std::equal(C.toks.begin(), C.toks.begin() + C.pos, prompt.begin()) &&
+                std::equal(C.toks.begin(), C.toks.begin() + C.pos, kv_toks.begin())) {
+                best_pos = C.pos;
+                best_idx = i;
+            }
+        }
+        if (best_idx < 0) {
+            reset_state();
+            kv_toks.clear();
+            return 0;
+        }
+        auto& C = ckpts[best_idx];
+        C.stamp = ++ckpt_clock;
+        const size_t conv_floats = 8192ULL * 3ULL;
+        const size_t ssm_floats = (size_t) gdn_hv * gdn_dk * gdn_dv;
+        for (int g = 0; g < n_gdn; ++g) {
+            CK(cudaMemcpyAsync(d_conv_hist[g], C.h_conv + (size_t) g * conv_floats, conv_floats * sizeof(float),
+                               cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_ssm_state[g], C.h_ssm + (size_t) g * ssm_floats, ssm_floats * sizeof(float),
+                               cudaMemcpyHostToDevice, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        kv_toks.resize(best_pos);
+        return best_pos;
     }
 
     void reset_state() {
@@ -2654,27 +2886,46 @@ struct Gc4Engine {
         if (T <= kMaxT && chunk_len >= 512) {
             const int n_splits = std::min(kMaxKvSplits, (chunk_len + 255) / 256);
             dim3 gs(n_heads, T, n_splits);
+            dim3 gqt(n_heads, 1, n_splits);
             dim3 gc(n_heads, T);
             switch (mode) {
             case KV_F16:
-                k_mla_attn_split<KV_F16><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
-                                                             d_split_l, pos0, chunk_start, chunk_len, n_heads,
-                                                             attn_scale, n_splits, noncausal);
+                if (T >= 2) {
+                    k_mla_attn_split_qt<KV_F16><<<gqt, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                     d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                     T, attn_scale, n_splits, noncausal);
+                } else {
+                    k_mla_attn_split<KV_F16><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                 d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                 attn_scale, n_splits, noncausal);
+                }
                 k_mla_split_combine<KV_F16><<<gc, 256, 0, st>>>(d_split_o, d_split_m, d_split_l, d_o_lat, d_mla_m,
                                                                 d_mla_l, n_heads, n_splits, init_state, finalize_state);
                 break;
             case KV_K4V4:
-                k_mla_attn_split<KV_K4V4><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
-                                                              d_split_l, pos0, chunk_start, chunk_len, n_heads,
-                                                              attn_scale, n_splits, noncausal);
+                if (T >= 2) {
+                    k_mla_attn_split_qt<KV_K4V4><<<gqt, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                      d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                      T, attn_scale, n_splits, noncausal);
+                } else {
+                    k_mla_attn_split<KV_K4V4><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                  d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                  attn_scale, n_splits, noncausal);
+                }
                 k_mla_split_combine<KV_K4V4><<<gc, 256, 0, st>>>(d_split_o, d_split_m, d_split_l, d_o_lat, d_mla_m,
                                                                  d_mla_l, n_heads, n_splits, init_state,
                                                                  finalize_state);
                 break;
             default:
-                k_mla_attn_split<KV_INT8><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
-                                                              d_split_l, pos0, chunk_start, chunk_len, n_heads,
-                                                              attn_scale, n_splits, noncausal);
+                if (T >= 2) {
+                    k_mla_attn_split_qt<KV_INT8><<<gqt, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                      d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                      T, attn_scale, n_splits, noncausal);
+                } else {
+                    k_mla_attn_split<KV_INT8><<<gs, 256, 0, st>>>(d_q_abs, d_q_rot, kv_chunk, d_split_o, d_split_m,
+                                                                  d_split_l, pos0, chunk_start, chunk_len, n_heads,
+                                                                  attn_scale, n_splits, noncausal);
+                }
                 k_mla_split_combine<KV_INT8><<<gc, 256, 0, st>>>(d_split_o, d_split_m, d_split_l, d_o_lat, d_mla_m,
                                                                  d_mla_l, n_heads, n_splits, init_state,
                                                                  finalize_state);
@@ -3064,8 +3315,8 @@ struct Gc4Engine {
         k_gated_norm<<<T, 256, 0, st>>>(d_out, L.post_ffw_norm.w, L.post_ffw_norm.gate_up, L.post_ffw_norm.gate_down,
                                         d_out, n_embd, n_embd, n_embd, norm_rank, rms_eps, norm_gate_weight, 1.0f);
         k_add_vec<<<(T * n_embd) / 256, 256, 0, st>>>(d_x, d_out, T * n_embd);
-        if (cvec_active && l < (int) d_cvec1.size() && d_cvec1[l] != nullptr) {
-            k_cvec_apply<<<T, 256, 0, st>>>(d_x, d_cvec1[l], d_cvec2[l], n_embd, cvec_scale, cvec_mode);
+        if (d_cvec_scale && l < (int) d_cvec1.size() && d_cvec1[l] != nullptr) {
+            k_cvec_apply<<<T, 256, 0, st>>>(d_x, d_cvec1[l], d_cvec2[l], n_embd, d_cvec_scale, cvec_mode);
         }
         if (dflash2.loaded && (l == 1 || l == 8 || l == 15 || l == 22 || l == 29)) {
             int tap_idx = (l - 1) / 7;
@@ -3864,6 +4115,10 @@ struct Gc4Engine {
             if (s.second) cudaFreeHost(s.first);
             else delete[] s.first;
         }
+        for (auto& C : ckpts) {
+            if (C.h_conv) cudaFreeHost(C.h_conv);
+            if (C.h_ssm) cudaFreeHost(C.h_ssm);
+        }
         if (h_embd_tmp) cudaFreeHost(h_embd_tmp);
         for (int k = 0; k < Dflash2W::kLayers; ++k) {
             if (h_df_taps_layer[k]) cudaFreeHost(h_df_taps_layer[k]);
@@ -3917,23 +4172,26 @@ std::vector<int32_t> parse_ids(const std::string& s) {
     return out;
 }
 
-/// Shared generation loop (both CLI and --serve) supporting batched prefill & Recurrent MTP speculative decode.
+/// Shared generation loop (both CLI and --serve) supporting multi-turn prefix reuse, batched prefill & speculative decode.
 template <typename EmitFn>
 int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_new,
                    const strata::qwen35::Sampling& samp, std::mt19937_64& rng, EmitFn emit_tok,
-                   double& pp_ms_out, double& tg_ms_out) {
-    eng.reset_state();
-    auto t_pp0 = Clock::now();
-    // Balanced batched prefill in chunks of <= kPrefillT (avoids small tail chunks sweeping all 192 experts!)
+                   double& pp_ms_out, double& tg_ms_out, int* reused_out = nullptr) {
     const int n_p = (int) prompt.size();
-    const int n_chunks = std::max(1, (n_p + kPrefillT - 1) / kPrefillT);
+    const int reused = eng.try_restore_prefix(prompt);
+    if (reused_out) *reused_out = reused;
+    auto t_pp0 = Clock::now();
+    // Balanced batched prefill over remaining suffix [reused .. n_p)
+    const int n_rem = n_p - reused;
+    const int n_chunks = std::max(1, (n_rem + kPrefillT - 1) / kPrefillT);
     int last_chunk = 1;
-    for (int ci = 0, i = 0; i < n_p; ++ci) {
+    for (int ci = 0, i = reused; i < n_p; ++ci) {
         const int rem_chunks = n_chunks - ci;
         int chunk = (n_p - i + rem_chunks - 1) / rem_chunks;
         bool is_last = (i + chunk == n_p);
         last_chunk = chunk;
         eng.forward_tokens(prompt.data() + i, chunk, i, is_last, false, /*last_row_only=*/true);
+        eng.kv_toks.insert(eng.kv_toks.end(), prompt.begin() + i, prompt.begin() + i + chunk);
         // Feed MTP KV cache for prompt tokens 0..n_p-2 so MTP sees the prompt context!
         if (eng.mtp.loaded) {
             for (int j = 0; j < chunk; ++j) {
@@ -3945,6 +4203,7 @@ int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_n
         }
         i += chunk;
     }
+    eng.save_checkpoint(eng.kv_toks, n_p);
     pp_ms_out = ms_since(t_pp0);
 
     auto hist = strata::qwen35::penalty_history_start(prompt, false);
@@ -3969,6 +4228,7 @@ int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_n
         const bool use_mtp = !use_dflash && eng.mtp.loaded && eng.spec_k > 0;
         if (!use_dflash && !use_mtp) {
             eng.forward_tokens(&cur_tok, 1, pos, true, false);
+            eng.kv_toks.push_back(cur_tok);
             ++pos;
             cur_tok = eng.sample_row(0, samp, hist, rng);
         } else {
@@ -3976,6 +4236,7 @@ int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_n
             const int K_draft = std::min(max_draft, std::min(max_new - n_gen, eng.max_ctx - pos - 1));
             if (K_draft <= 0) {
                 eng.forward_tokens(&cur_tok, 1, pos, true, false);
+                eng.kv_toks.push_back(cur_tok);
                 ++pos;
                 cur_tok = eng.sample_row(0, samp, hist, rng);
                 continue;
@@ -4019,6 +4280,7 @@ int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_n
             if (accepted < K_draft) {
                 eng.restore_gdn_and_replay(accepted + 1);
             }
+            for (int j = 0; j <= accepted; ++j) eng.kv_toks.push_back(win[j]);
             if (use_mtp) {
                 for (int j = 0; j < accepted; ++j) {
                     eng.mtp_step(win[j + 1], eng.d_last_h + (size_t) j * eng.n_embd, pos + j, eng.d_mtp_h, false);
@@ -4031,6 +4293,9 @@ int run_generation(Gc4Engine& eng, const std::vector<int32_t>& prompt, int max_n
             if (hist.back() == eng.eos_id || n_gen >= max_new) break;
             cur_tok = next_tok;
         }
+    }
+    if ((int) eng.kv_toks.size() > n_p) {
+        eng.save_checkpoint(eng.kv_toks, (int) eng.kv_toks.size());
     }
     tg_ms_out = ms_since(t_tg0);
     return n_gen;
@@ -4213,6 +4478,10 @@ int run(int argc, char** argv) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line == "QUIT") break;
         if (line == "STOP") continue;
+        if (line.rfind("ROUTE_PRIOR ", 0) == 0) {
+            eng.route_prior = (float) std::atof(line.c_str() + 12);
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) continue;
 
         std::istringstream iss(line.substr(4));
@@ -4220,7 +4489,7 @@ int run(int argc, char** argv) {
         strata::qwen35::Sampling samp;
         std::string tok;
         std::vector<int32_t> prompt;
-        bool req_cvec = true;   // absent = on (server's projection_key contract)
+        float req_cvec_frac = 1.0f;   // absent = 100% on (server's projection_key contract)
         bool first_tok = true;
         while (iss >> tok) {
             if (first_tok && !tok.empty() && std::isdigit((unsigned char) tok[0]) && tok.find(',') == std::string::npos &&
@@ -4244,7 +4513,7 @@ int run(int argc, char** argv) {
             else if (tok.rfind("penalty_present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 16);
             else if (tok.rfind("present=", 0) == 0) samp.present = (float) std::atof(tok.c_str() + 8);
             else if (tok.rfind("penalty_last_n=", 0) == 0) samp.last_n = std::atoi(tok.c_str() + 15);
-            else if (tok.rfind("cvec=", 0) == 0) req_cvec = std::atoi(tok.c_str() + 5) != 0;
+            else if (tok.rfind("cvec=", 0) == 0) req_cvec_frac = (float) std::atof(tok.c_str() + 5);
             else if (tok.rfind("seed=", 0) == 0) {
                 samp.seed = std::strtoull(tok.c_str() + 5, nullptr, 10);
                 if (samp.seed) rng.seed(samp.seed);
@@ -4263,7 +4532,8 @@ int run(int argc, char** argv) {
         double pp_ms = 0, tg_ms = 0;
         bool pp_sent = false;
         bool hit_eos = false;
-        if (!eng.d_cvec1.empty()) eng.set_cvec_active(req_cvec);
+        int reused = 0;
+        if (!eng.d_cvec1.empty()) eng.set_cvec_frac(req_cvec_frac);
         int emitted_n = 0;
         const int64_t acc0 = eng.prof_drafts_accepted;
         const int64_t off0 = eng.prof_drafts_proposed;
@@ -4279,10 +4549,11 @@ int run(int argc, char** argv) {
                 std::printf("T %d\n", t);   // the server's stop_ids (eos) ends the reply on it and hides it
                 std::fflush(stdout);
             },
-            pp_ms, tg_ms);
+            pp_ms, tg_ms, &reused);
         const char* finish_str = hit_eos ? "stop" : "length";
-        std::printf("DONE %d %zu %.1f %.1f %s %lld %lld 0\n", emitted_n, prompt.size(), pp_ms, tg_ms, finish_str,
-                    (long long) (eng.prof_drafts_accepted - acc0), (long long) (eng.prof_drafts_proposed - off0));
+        std::printf("DONE %d %zu %.1f %.1f %s %lld %lld %d\n", emitted_n, prompt.size(), pp_ms, tg_ms, finish_str,
+                    (long long) (eng.prof_drafts_accepted - acc0), (long long) (eng.prof_drafts_proposed - off0),
+                    reused);
         std::fflush(stdout);
     }
     eng.save_profile_file(profile_save);
