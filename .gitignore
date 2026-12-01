@@ -124,3 +124,9 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# GigaChat4 local runtime profile, session records & private abliteration test data
+/gc4-profile.bin
+/.hierarchy-tasks/
+/docs/bench-results/2026-11-29-gigachat4-overrefusal/
+/docs/media/gigachat4-abliteration-before-after.jpeg

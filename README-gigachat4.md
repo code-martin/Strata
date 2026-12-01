@@ -11,8 +11,8 @@ expert profile loaded, greedy (temperature 0). One run per cell — treat the fi
 
 ## What was added to Strata
 
-Four files, one of them the engine. Nothing in the rest of Strata was changed; the existing Strata server serves it
-unchanged.
+The CUDA engine (`strata-gc4`), the F16 abliteration vector and converter, and fractional control-vector scaling in the
+Strata server and web UI:
 
 | File | What it is |
 | --- | --- |
@@ -20,6 +20,12 @@ unchanged.
 | `engine/src/gigachat4/gc4_main.cpp` | entry point |
 | `engine/include/strata/gigachat4/engine.hpp` | entry point declaration |
 | `engine/cmake/strata_gpu_engine.cmake` | builds the `strata-gc4` binary (CUDA only) |
+| `terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf` | bundled F16 2D abliteration vector (0.33 MB, layers 8–30) |
+| `terminal/tools/controlvector_f16.py` | converts F32 control vectors to F16 and verifies values |
+| `terminal/tools/gguf_writer.py` | F16 tensor support for control-vector writing |
+| `terminal/serve/server.py`, `terminal/serve/server_parts/http_api.py` | fractional `cvec` scale (`0..1` / `0..100%`) forwarding and settings validation |
+| `terminal/serve/web/app.js`, `terminal/serve/web/index.html` | chat UI *Abliteration vector* slider (`0..100%`) and `ESP X%` / `stock` tag |
+| `README-gigachat4.md` | documentation |
 
 The engine reuses Strata's own parts rather than writing new ones: the GGUF reader, the quantized matvec/matmul
 kernels, the CPU expert pool, and the sampler with its penalties. That is why the binary is small and why the
@@ -98,13 +104,28 @@ strata-gc4: prompt 2281 tok in 2492.8 ms (915.0 tok/s)
 experts that are already in VRAM a small routing bonus, so a token is a little likelier to use one that is already
 loaded. Both are measured on this machine, and both are choices, not laws — try your own mix.
 
+### Realistic sampling & 10 GB VRAM ceiling (`temp >= 0.7`, `4K–10K`)
+
+With realistic sampling (`temp = 0.7–1.0`) and `4K–10K+` context on RTX 3080 10 GB (`IQ4_XS`, 19.18 GiB):
+
+- **Prefill:** **925–1,078 tok/s** (`1,078 tok/s` at 4K, `946 tok/s` at 4.6K Russian, `936 tok/s` at 6.2K code,
+  `926 tok/s` at 8.2K).
+- **Decode:** **15–22 tok/s** on 10K context (`22.1 tok/s` at `--vram-reserve-mib 850`; drops to `12–14 tok/s` at
+  `--vram-reserve-mib 500` on Windows WDDM due to driver VRAM paging) and up to ~30 tok/s on shorter prompts.
+- **Why decode plateaus around ~20 tok/s:** only ~1,812–1,935 of the 5,952 experts (~31–32%) fit in 10 GB VRAM; the
+  remaining ~68% live in host RAM, so PCIe + CPU RAM bandwidth per verify step sets a hardware floor (and at
+  `temp >= 0.7`, DFlash2 acceptance is ~37% vs 78–85% greedy). Breaking past ~20–30 tok/s requires smaller expert
+  quants (`IQ3_XXS` / `IQ2_XS`) or a GPU with more VRAM.
+
 ---
 
 ## Abliteration (the control vector)
 
 The vector is an ordinary GGUF of `direction.<layer>` (and optionally `direction2.<layer>`) tensors, the same format
-Strata's control vectors use. The package used here is `gc4-sanasol-abliteration-2d.gguf`: 2D directions for layers
-8–30, 23 layers steered. The engine applies it in one kernel at the residual stream.
+Strata's control vectors use. The bundled package is
+[`terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf`](terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf)
+(0.33 MB F16): 2D directions for layers 8–30, 23 layers steered. The engine applies it in one kernel at the residual
+stream.
 
 ### Projection, not addition
 
@@ -133,11 +154,14 @@ or `stock` in the history so an answer can always be traced back to the setting 
 
 ```sh
 # full vector, projection, layers 8..30 (what the run configs use)
---control-vector-scaled <path>/gc4-sanasol-abliteration-2d.gguf:1.0 \
+--control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:1.0 \
 --cvec-mode project --control-vector-layer-range 8 30
 
+# partial projection (25%)
+--control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.25
+
 # the stock model, still started with the vector loaded
---control-vector-scaled <path>/gc4-sanasol-abliteration-2d.gguf:0.0
+--control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.0
 ```
 
 Changing the strength between requests drops the conversation cache once, because the cached prefixes were computed
@@ -156,9 +180,9 @@ steered nothing while the log still said it was loaded).
 | F32 file | 10,240 B | 0.66 MB |
 | F16 file | 5,120 B | 0.33 MB |
 
-`gc4-sanasol-abliteration-2d.gguf` ships as F32 and needs no conversion. To make the file itself
-compact, rewrite it as F16 — metadata is copied, every value is the round-to-nearest F16 of the
-original, and the output is reopened and checked tensor by tensor:
+The original `gc4-sanasol-abliteration-2d.gguf` shipped as F32 (0.66 MB); the file bundled in this branch was converted to
+F16 (0.33 MB) with [`terminal/tools/controlvector_f16.py`](terminal/tools/controlvector_f16.py) — metadata is copied,
+every value is the round-to-nearest F16 of the original, and the output is reopened and checked tensor by tensor:
 
 ```sh
 python terminal/tools/controlvector_f16.py IN.gguf OUT.gguf
@@ -245,14 +269,19 @@ The engine binary is `build/strata-gc4.exe` (CUDA only; `--serve` speaks the Str
 ```sh
 strata-gc4.exe --serve \
   --model GigaChat4-37B-A4B-IQ4_XS.gguf \
-  --control-vector-scaled gc4-sanasol-abliteration-2d.gguf:1.0 \
+  --control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:1.0 \
   --cvec-mode project --control-vector-layer-range 8 30 \
   --max-context 262144 --kv-resident 32768 --kv k4v4 \
-  --vram-reserve-mib 500 --pcie-frac 0.80 \
+  --vram-reserve-mib 850 --pcie-frac 0.80 \
   --dflash2 gc4-dflash2-q4_0.gguf --dflash2-depth 5 \
   --route-prior 0.1 \
   --expert-profile gc4-profile.bin --expert-profile-save gc4-profile.bin
 ```
+
+Use `:0.25` instead of `:1.0` for partial projection, and on Windows WDDM prefer `--vram-reserve-mib 850`
+over `500` to avoid driver VRAM paging (`22.1` vs `12–14 tok/s` at 10K context). For Strata server chat formatting,
+make sure the model's `strata-tokenizer` has `"eos": 2` (`</s>`) in `tokenizer.json` and `enable_thinking` support in
+`chat_template.jinja`.
 
 Every flag, with the reason for its default:
 
