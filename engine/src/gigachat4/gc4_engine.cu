@@ -190,9 +190,11 @@ __global__ void k_add_vec(float* __restrict__ dst, const float* __restrict__ src
 }
 
 /// Control vector on residual stream `x [T, D]` (grid.x = T, block.x = 256), reading scale from device memory.
+/// The directions live on the device as F16 (half the bytes of F32; the projection is a dot product, so the
+/// half mantissa costs ~0.1% of the component removed, verified by the F32-vs-F16 A/B).
 /// mode 0 (project): x <- x - scale * (x . v1) * v1  [- scale * (x . v2) * v2 if v2 != nullptr]
 /// mode 1 (add):     x <- x + scale * v1
-__global__ void k_cvec_apply(float* __restrict__ x, const float* __restrict__ v1, const float* __restrict__ v2,
+__global__ void k_cvec_apply(float* __restrict__ x, const half* __restrict__ v1, const half* __restrict__ v2,
                              int D, const float* __restrict__ scale_ptr, int mode) {
     const float scale = *scale_ptr;
     if (scale <= 0.0f) return;
@@ -200,19 +202,19 @@ __global__ void k_cvec_apply(float* __restrict__ x, const float* __restrict__ v1
     const int tid = threadIdx.x;
     float* xt = x + (size_t) t * D;
     if (mode == 1) {
-        for (int i = tid; i < D; i += blockDim.x) xt[i] += scale * v1[i];
+        for (int i = tid; i < D; i += blockDim.x) xt[i] += scale * __half2float(v1[i]);
         return;
     }
     float dot1 = 0.0f;
-    for (int i = tid; i < D; i += blockDim.x) dot1 += xt[i] * v1[i];
+    for (int i = tid; i < D; i += blockDim.x) dot1 += xt[i] * __half2float(v1[i]);
     dot1 = block_sum_256(dot1) * scale;
     if (v2) {
         float dot2 = 0.0f;
-        for (int i = tid; i < D; i += blockDim.x) dot2 += xt[i] * v2[i];
+        for (int i = tid; i < D; i += blockDim.x) dot2 += xt[i] * __half2float(v2[i]);
         dot2 = block_sum_256(dot2) * scale;
-        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * v1[i] + dot2 * v2[i];
+        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * __half2float(v1[i]) + dot2 * __half2float(v2[i]);
     } else {
-        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * v1[i];
+        for (int i = tid; i < D; i += blockDim.x) xt[i] -= dot1 * __half2float(v1[i]);
     }
 }
 
@@ -1933,8 +1935,8 @@ struct Gc4Engine {
     float cvec_base_scale = 0.0f; // base scale from CLI (--control-vector-scaled)
     float cvec_scale = 0.0f;      // active effective scale = cvec_base_scale * frac
     float* d_cvec_scale = nullptr;// device float read directly by k_cvec_apply (CUDA Graph-safe!)
-    std::vector<float*> d_cvec1;  // [n_layers]
-    std::vector<float*> d_cvec2;  // [n_layers] (optional 2nd orthonormal basis vector)
+    std::vector<half*> d_cvec1;    // [n_layers] F16 directions (half the bytes of F32)
+    std::vector<half*> d_cvec2;    // [n_layers] (optional 2nd orthonormal basis vector), also F16
 
     // Multi-turn pinned host GDN prefix cache + live KV token ledger
     struct GdnCheckpoint {
@@ -2697,12 +2699,27 @@ struct Gc4Engine {
         d_cvec1.assign(n_layers, nullptr);
         d_cvec2.assign(n_layers, nullptr);
         int n1 = 0, n2 = 0;
+        bool warned_type = false;
         for (int l = cvec_first; l <= cvec_last; ++l) {
-            auto load_dir = [&](const std::string& name) -> float* {
+            auto load_dir = [&](const std::string& name) -> half* {
                 const auto* t = f.find(name);
-                if (!t || t->type != 0 || (int) t->elements() != n_embd) return nullptr;
+                if (!t || (int) t->elements() != n_embd) return nullptr;
+                if (t->type != 0 && t->type != 1) {   // F32 and F16 only; anything else is not a direction here
+                    if (!warned_type) {
+                        std::fprintf(stderr,
+                                     "strata-gc4: control vector %s: %s has type %s, need F32 or F16 (rest skipped)\n",
+                                     path.c_str(), name.c_str(), t->type_name());
+                        warned_type = true;
+                    }
+                    return nullptr;
+                }
                 std::vector<float> v(n_embd);
-                std::memcpy(v.data(), f.tensor_data(*t), (size_t) n_embd * sizeof(float));
+                if (t->type == 0) {
+                    std::memcpy(v.data(), f.tensor_data(*t), (size_t) n_embd * sizeof(float));
+                } else {
+                    const auto* h = reinterpret_cast<const uint16_t*>(f.tensor_data(*t));
+                    for (int i = 0; i < n_embd; ++i) v[i] = f16_to_f32_host(h[i]);
+                }
                 if (mode == 0) {
                     double nrm = 0.0;
                     for (float x : v) nrm += (double) x * x;
@@ -2710,8 +2727,14 @@ struct Gc4Engine {
                     float inv = (float) (1.0 / std::sqrt(nrm));
                     for (float& x : v) x *= inv;
                 }
-                float* d = (float*) gpu_alloc((size_t) n_embd * sizeof(float));
-                CK(cudaMemcpy(d, v.data(), (size_t) n_embd * sizeof(float), cudaMemcpyHostToDevice));
+                // Pack as `half`, not uint16_t: assigning __float2half() to an integer truncates the
+                // float value (every unit-vector component is < 1 -> all zeros -> the projection
+                // silently becomes a no-op; caught by the F32-vs-F16 A/B).
+                std::vector<half> packed(n_embd);
+                for (int i = 0; i < n_embd; ++i) packed[i] = __float2half(v[i]);
+                static_assert(sizeof(half) == 2, "F16 must be 2 bytes");
+                half* d = (half*) gpu_alloc((size_t) n_embd * sizeof(half));
+                CK(cudaMemcpy(d, packed.data(), (size_t) n_embd * sizeof(half), cudaMemcpyHostToDevice));
                 return d;
             };
             if ((d_cvec1[l] = load_dir("direction." + std::to_string(l))) != nullptr) ++n1;

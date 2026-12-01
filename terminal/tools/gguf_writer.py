@@ -108,6 +108,12 @@ class GGUFWriter:
         a = np.ascontiguousarray(arr, dtype="<f4")
         self.tensors.append(_Tensor(name, list(a.shape), "F32", a.tobytes()))
 
+    def add_f16(self, name: str, arr: np.ndarray) -> None:
+        """IEEE half, round-to-nearest-even — the compact type for direction vectors (controlvector
+        GGUFs): half the bytes of F32 with ~0.1% error, which strata-gc4's kernel reads natively."""
+        a = np.ascontiguousarray(arr, dtype="<f2")
+        self.tensors.append(_Tensor(name, list(a.shape), "F16", a.tobytes()))
+
     def add_q2_0(self, name: str, arr: np.ndarray, shape: list[int]) -> None:
         """`arr` is (rows, in_features) row-major with every row `shape[0]` long; `shape` is the FULL
         GGUF shape. The shape must be passed explicitly, not inferred as [in, rows]: a fused expert
