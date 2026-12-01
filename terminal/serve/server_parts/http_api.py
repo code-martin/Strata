@@ -401,8 +401,18 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
         elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+            # true/false are the two ends; a number in 0..1 is the scale itself and a number above 1 is a
+            # percentage (25 -> 0.25), the same reading the engine key uses (Server.projection_key)
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)):
+                frac = float(value) / 100.0 if float(value) > 1.0 else float(value)
+                if not 0.0 <= frac <= 1.0:
+                    raise ValueError("experimental_speed_projection: a number from 0 to 1 (or 0 to 100 as a "
+                                     "percentage), or true or false")
+                value = frac
+            else:
+                raise ValueError("experimental_speed_projection: true or false, or a number from 0 to 1")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p") else value
@@ -574,10 +584,19 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
             out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
         elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
+            # true/false, or the scale itself: 0..1, and above 1 read as a percentage (see Server.projection_key)
+            if isinstance(value, bool):
+                out[key] = value
+                continue
+            if not isinstance(value, (int, float)):
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
+                                 "false, or a number from 0 to 1 (0 to 100 as a percentage) — the default for "
+                                 "requests that leave it out, when the engine has the vector")
+            frac = float(value) / 100.0 if float(value) > 1.0 else float(value)
+            if not 0.0 <= frac <= 1.0:
+                raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected a "
+                                 "number from 0 to 1 (or 0 to 100 as a percentage)")
+            out[key] = frac
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
