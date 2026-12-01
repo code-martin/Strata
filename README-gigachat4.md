@@ -124,8 +124,9 @@ With realistic sampling (`temp = 0.7–1.0`) and `4K–10K+` context on RTX 3080
 The vector is an ordinary GGUF of `direction.<layer>` (and optionally `direction2.<layer>`) tensors, the same format
 Strata's control vectors use. The bundled package is
 [`terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf`](terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf)
-(0.33 MB F16): 2D directions for layers 8–30, 23 layers steered. The engine applies it in one kernel at the residual
-stream.
+(0.33 MB F16): 2D directions for layers 8–30, 23 layers steered. When present, the engine **auto-loads it and enables
+projection by default at scale `0.1` (`10%`)**; pass `--no-control-vector` to skip loading, or dial it anywhere from
+`0%` (stock) to `100%` per request. The engine applies it in one kernel at the residual stream.
 
 ### Projection, not addition
 
@@ -148,17 +149,18 @@ The scale is a single float in device memory, which the kernel reads directly. T
 - **It is continuous, not a toggle.** `cvec=0` is the stock model, `cvec=1` is the full vector, and anything between
   is a partial projection. This is how the web UI's slider works.
 
-On the wire, the engine says `INFO cvec=1` at start-up so the Strata server knows a vector is loaded, and every
-request carries `cvec=<frac>`; a request without the token is treated as 1.0 (on). The UI shows every reply as `ESP`
-or `stock` in the history so an answer can always be traced back to the setting that produced it.
+On the wire, the engine reports `INFO cvec=0.10` (its default scale) at start-up so the Strata server knows a vector is
+loaded, and every request carries `cvec=<frac>`; a request without the token uses the engine's default (`0.10`). The UI
+shows every reply as `ESP X%` or `stock` in the history so an answer can always be traced back to the setting that
+produced it.
 
 ```sh
-# full vector, projection, layers 8..30 (what the run configs use)
---control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:1.0 \
---cvec-mode project --control-vector-layer-range 8 30
+# default: bundled F16 vector auto-loaded at scale 0.1 (10%), projection, layers 8..30
+# (pass --no-control-vector to skip loading it)
 
-# partial projection (25%)
---control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.25
+# override scale explicitly, e.g. 0.1 or full 1.0
+--control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.1 \
+--cvec-mode project --control-vector-layer-range 8 30
 
 # the stock model, still started with the vector loaded
 --control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.0
@@ -269,7 +271,7 @@ The engine binary is `build/strata-gc4.exe` (CUDA only; `--serve` speaks the Str
 ```sh
 strata-gc4.exe --serve \
   --model GigaChat4-37B-A4B-IQ4_XS.gguf \
-  --control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:1.0 \
+  --control-vector-scaled terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf:0.1 \
   --cvec-mode project --control-vector-layer-range 8 30 \
   --max-context 262144 --kv-resident 32768 --kv k4v4 \
   --vram-reserve-mib 850 --pcie-frac 0.80 \
@@ -278,10 +280,11 @@ strata-gc4.exe --serve \
   --expert-profile gc4-profile.bin --expert-profile-save gc4-profile.bin
 ```
 
-Use `:0.25` instead of `:1.0` for partial projection, and on Windows WDDM prefer `--vram-reserve-mib 850`
-over `500` to avoid driver VRAM paging (`22.1` vs `12–14 tok/s` at 10K context). For Strata server chat formatting,
-make sure the model's `strata-tokenizer` has `"eos": 2` (`</s>`) in `tokenizer.json` and `enable_thinking` support in
-`chat_template.jinja`.
+The bundled F16 vector is auto-loaded at `0.1` (`10%`) even when `--control-vector-scaled` is omitted; adjust it
+continuously (`0..100%`) in the chat UI slider or via `cvec=` (`--no-control-vector` skips loading). On Windows WDDM
+prefer `--vram-reserve-mib 850` over `500` to avoid driver VRAM paging (`22.1` vs `12–14 tok/s` at 10K context). For
+Strata server chat formatting, make sure the model's `strata-tokenizer` has `"eos": 2` (`</s>`) in `tokenizer.json` and
+`enable_thinking` support in `chat_template.jinja`.
 
 Every flag, with the reason for its default:
 
@@ -299,10 +302,11 @@ Every flag, with the reason for its default:
 | `--spec K` | built-in MTP drafting depth (used when no DFlash2 file is given) | 2 |
 | `--dflash2 PATH` / `--dflash2-depth D` | DFlash2 drafter and its depth (1–7) | off / 7 |
 | `--expert-profile P` / `--expert-profile-save P` | load / save the expert-frequency record | off |
-| `--control-vector C` | control vector at full scale | off |
-| `--control-vector-scaled C[:F]` | control vector with a scale | off |
+| `--control-vector C` | control vector path (active scale starts at `0.1`) | bundled F16 at `0.1` |
+| `--control-vector-scaled C[:F]` | control vector with initial scale `F` | bundled F16 at `0.1` |
+| `--no-control-vector` | disable auto-loading the bundled F16 control vector | off |
 | `--cvec-mode project\|add` | remove the direction, or add it | `project` |
-| `--control-vector-layer-range A B` | the layers it applies to | 1–31 |
+| `--control-vector-layer-range A B` | the layers it applies to | 8–30 |
 | `--dump-hidden-mean F --prompts-file P` | write the mean hidden state per layer, to build a vector | off |
 | `--temp T` | temperature; 0 is greedy | 0 |
 | `--profile` | per-part timings and the VRAM/PCIe/CPU expert shares | off |

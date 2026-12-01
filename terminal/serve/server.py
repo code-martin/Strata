@@ -6685,11 +6685,17 @@ class Service:
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
-                            # the strength this request ran at: None when no vector is loaded, 1.0 when the
-                            # request left the setting out, else its own scale (a percentage above 1 is read as such)
+                            # the strength this request ran at: None when no vector is loaded, engine default
+                            # (from INFO cvec, e.g. 0.10 for gc4, or 1.0 when non-numeric) when the request left
+                            # the setting out, else its own scale (a percentage above 1 is read as such)
+                            try:
+                                _default_proj = float(cvec)
+                            except (TypeError, ValueError):
+                                _default_proj = 1.0
                             _pv = (sampling or {}).get("experimental_speed_projection")
                             _proj_val = None if not loaded else (
-                                1.0 if (_pv is None or _pv is True)
+                                _default_proj if _pv is None
+                                else 1.0 if _pv is True
                                 else 0.0 if _pv is False
                                 else (float(_pv) / 100.0 if float(_pv) > 1.0 else float(_pv)))
                             hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None

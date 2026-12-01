@@ -2686,12 +2686,13 @@ struct Gc4Engine {
                      (double) free_vram / (1024.0 * 1024.0));
     }
 
-    void load_control_vector(const std::string& path, float scale, int mode, int first, int last) {
-        if (path.empty() || scale == 0.0f) return;
+    void load_control_vector(const std::string& path, float base_scale, float init_frac, int mode, int first, int last) {
+        if (path.empty() || base_scale <= 0.0f) return;
         strata::GgufFile f(path);
         cvec_mode = mode;
-        cvec_base_scale = scale;
-        cvec_scale = scale;
+        cvec_base_scale = base_scale;
+        init_frac = std::min(1.0f, std::max(0.0f, init_frac));
+        cvec_scale = base_scale * init_frac;
         if (!d_cvec_scale) d_cvec_scale = (float*) gpu_alloc(sizeof(float));
         CK(cudaMemcpy(d_cvec_scale, &cvec_scale, sizeof(float), cudaMemcpyHostToDevice));
         cvec_first = std::max(0, first);
@@ -2740,8 +2741,8 @@ struct Gc4Engine {
             if ((d_cvec1[l] = load_dir("direction." + std::to_string(l))) != nullptr) ++n1;
             if ((d_cvec2[l] = load_dir("direction2." + std::to_string(l))) != nullptr) ++n2;
         }
-        std::fprintf(stderr, "strata-gc4: control vector %s (mode=%s, scale=%.2f, layers %d..%d, %d 1D + %d 2D steered)\n",
-                     path.c_str(), mode == 0 ? "project" : "add", scale, cvec_first, cvec_last, n1, n2);
+        std::fprintf(stderr, "strata-gc4: control vector %s (mode=%s, scale=%.2f (base=%.2f), layers %d..%d, %d 1D + %d 2D steered)\n",
+                     path.c_str(), mode == 0 ? "project" : "add", cvec_scale, base_scale, cvec_first, cvec_last, n1, n2);
     }
 
     void clear_prefix_cache() {
@@ -4333,7 +4334,9 @@ int run(int argc, char** argv) {
     std::string tokens_arg;
     std::string profile_load, profile_save;
     std::string cvec_path;
-    float cvec_scale = 0.0f;
+    float cvec_base = 1.0f;
+    float cvec_init_frac = 0.1f; // default active strength: 0.1 (10%)
+    bool no_cvec = false;
     int cvec_mode = 0;   // 0 = project, 1 = add
     int cvec_first = 8, cvec_last = 30;
     std::string dump_hidden_file;
@@ -4373,18 +4376,23 @@ int run(int argc, char** argv) {
         else if (a == "--spec" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
         else if (a == "--expert-profile" && i + 1 < argc) profile_load = argv[++i];
         else if (a == "--expert-profile-save" && i + 1 < argc) profile_save = argv[++i];
+        else if (a == "--no-control-vector") no_cvec = true;
         else if (a == "--control-vector" && i + 1 < argc) {
             cvec_path = argv[++i];
-            cvec_scale = 1.0f;
+            cvec_base = 1.0f;
+            cvec_init_frac = 0.1f;
         } else if (a == "--control-vector-scaled" && i + 1 < argc) {
             std::string s = argv[++i];
             size_t col = s.rfind(':');
             if (col != std::string::npos) {
                 cvec_path = s.substr(0, col);
-                cvec_scale = (float) std::atof(s.c_str() + col + 1);
+                float s_val = (float) std::atof(s.c_str() + col + 1);
+                cvec_base = (s_val > 1.0f) ? s_val : 1.0f;
+                cvec_init_frac = (s_val <= 0.0f) ? 0.0f : (s_val / cvec_base);
             } else {
                 cvec_path = s;
-                cvec_scale = 1.0f;
+                cvec_base = 1.0f;
+                cvec_init_frac = 0.1f;
             }
         } else if (a == "--cvec-mode" && i + 1 < argc) {
             std::string m = argv[++i];
@@ -4407,8 +4415,36 @@ int run(int argc, char** argv) {
     eng.exact_mmvq = exact_mmvq;
     eng.load(model_path, vram_reserve_mib, max_ctx, kv_resident, spec_k, kv_mode, dflash2_path, dflash2_depth,
              profile_load);
+    if (!no_cvec && cvec_path.empty()) {
+        auto file_exists = [](const std::string& p) -> bool {
+            FILE* fp = std::fopen(p.c_str(), "rb");
+            if (!fp) return false;
+            std::fclose(fp);
+            return true;
+        };
+        auto dir_of = [](const std::string& p) -> std::string {
+            size_t pos = p.find_last_of("/\\");
+            return (pos == std::string::npos) ? std::string() : p.substr(0, pos + 1);
+        };
+        const char* rel = "terminal/data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf";
+        const std::string exe_dir = (argc > 0 && argv[0]) ? dir_of(argv[0]) : std::string();
+        const std::string mdl_dir = dir_of(model_path);
+        const std::string candidates[] = {
+            rel,
+            "data/experimental-speed-projection/gc4-sanasol-abliteration-2d-f16.gguf",
+            exe_dir + "../" + rel,
+            exe_dir + "../../" + rel,
+            mdl_dir + "gc4-sanasol-abliteration-2d-f16.gguf",
+        };
+        for (const auto& cand : candidates) {
+            if (!cand.empty() && file_exists(cand)) {
+                cvec_path = cand;
+                break;
+            }
+        }
+    }
     if (!cvec_path.empty()) {
-        eng.load_control_vector(cvec_path, cvec_scale, cvec_mode, cvec_first, cvec_last);
+        eng.load_control_vector(cvec_path, cvec_base, cvec_init_frac, cvec_mode, cvec_first, cvec_last);
     }
 
     // Batch hidden-state mean extractor: reads 1 comma-separated prompt per line from --prompts-file,
@@ -4491,8 +4527,8 @@ int run(int argc, char** argv) {
     }
 
     // ---- --serve protocol (100% compatible with Strata serve/server.py) ----
-    // INFO cvec=1 tells the Strata server (and UI) a control vector is loaded, which shows the on/off switch
-    if (!eng.d_cvec1.empty()) std::printf("INFO cvec=1\n");
+    // INFO cvec=<frac> tells the Strata server (and UI) a control vector is loaded and its default scale
+    if (!eng.d_cvec1.empty()) std::printf("INFO cvec=%.2f\n", cvec_init_frac);
     std::printf("READY %d\n", eng.max_ctx);
     std::fflush(stdout);
     std::mt19937_64 rng(12345);
@@ -4512,7 +4548,7 @@ int run(int argc, char** argv) {
         strata::qwen35::Sampling samp;
         std::string tok;
         std::vector<int32_t> prompt;
-        float req_cvec_frac = 1.0f;   // absent = 100% on (server's projection_key contract)
+        float req_cvec_frac = cvec_init_frac;   // absent = default active strength (0.10 unless overridden on CLI)
         bool first_tok = true;
         while (iss >> tok) {
             if (first_tok && !tok.empty() && std::isdigit((unsigned char) tok[0]) && tok.find(',') == std::string::npos &&

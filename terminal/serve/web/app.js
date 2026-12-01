@@ -799,9 +799,9 @@ function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
   const s = String(c);
   if (!s.includes(":")) {
-    // an engine that says only "loaded" (gc4 prints `INFO cvec=1`): it knows no mode or layer range,
-    // so say what is true and leave the strength to the Sampling drawer
-    return "Abliteration control vector loaded at full strength; the strength is per chat in Sampling.";
+    // an engine that prints a scalar default (e.g. gc4 `INFO cvec=0.10`): show it and leave strength to Sampling
+    const defPct = Number.isFinite(+s) && +s <= 1 ? Math.round(+s * 100) : 10;
+    return `Abliteration control vector loaded (default ${defPct}%); the strength is per chat in Sampling.`;
   }
   const [mode, range, single] = s.split(":");
   const [a, b] = (range || "").split("-");
@@ -1029,14 +1029,17 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: 100, mcp: true, math: false,
+const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: 10, mcp: true, math: false,
                   chatList: false, chatEdit: false, whileBusy: "wait"};
-// the abliteration strength as a percent of the vector: false/0 = the stock model, true/absent = 100, a number is
-// already a percent (a fraction from the server, 0.25, is read as 25).  Snapped to the slider's 10% step.
+// the abliteration strength as a percent of the vector: false/0 = the stock model, true = 100, unset = 10, a
+// number is a percent (or a fraction in 0..1 from the server, 0.10 -> 10).  Snapped to the slider's 10% step.
 function espPct(v) {
   if (v === false) return 0;
-  if (v === true || v === undefined || v === null || v === "") return 100;
-  return Math.max(0, Math.min(100, Math.round(Number(v) / 10) * 10));
+  if (v === true) return 100;
+  if (v === undefined || v === null || v === "") return 10;
+  const n = Number(v);
+  const pct = (n > 0 && n <= 1) ? n * 100 : n;
+  return Math.max(0, Math.min(100, Math.round(pct / 10) * 10));
 }
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
