@@ -6094,10 +6094,6 @@ int main(int argc, char** argv) {
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
     if (!o.loop_adapter.empty()) {
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
-            return 2;
-        }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string loop_sum, loop_err;
         strata::kernels::loop_adapter_set_coda(o.loop_coda);

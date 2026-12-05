@@ -238,7 +238,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                                                  mac_gguf=bool(gguf) and be == "metal")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
-    if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
+    if not qwen4_family.loop_ready(build or ("UD-Q4_K_XL" if str(backend).lower() == "cuda" else None), backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
         if loop or any(f in args for f in qwen4_family.ALL_LOOP_FLAGS):
             args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
             if announce:
