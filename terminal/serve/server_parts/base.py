@@ -160,6 +160,32 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 
 
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+HYPHEN_CHAIN_CHARS = 200         # #5218: an aperiodic run-on of hyphen-joined words is the same failure
+SENTENCE_END = re.compile(r"[\u3002\uff01\uff1f!?\.\n]+")
+DEGENERACY_PUNCT_PER_1K = 6.0    # #5218: fewer sentence ends than this per 1000 chars is a run-on
+DEGENERACY_MIN_CHARS = 1000      # #5218: below this the density is too noisy to judge
+
+
+def longest_hyphen_chain(text, limit=6000):
+    """#5218: length of the longest run of hyphen-joined words near the end of the reasoning."""
+    tail = text[-limit:]
+    best = 0
+    for m in re.finditer(r"[A-Za-z]+(?:-[A-Za-z]+)+", tail):
+        if len(m.group(0)) > best:
+            best = len(m.group(0))
+    return best
+
+
+def reasoning_degeneracy(text, hyphen_chars=HYPHEN_CHAIN_CHARS, punct_per_1k=DEGENERACY_PUNCT_PER_1K):
+    """#5218: (name, detail) when the reasoning looks degenerate, else None."""
+    chain = longest_hyphen_chain(text)
+    if chain and hyphen_chars and chain >= hyphen_chars:
+        return ("hyphen run-on", "longest chain %d chars" % chain)
+    if len(text) >= DEGENERACY_MIN_CHARS and punct_per_1k:
+        density = len(SENTENCE_END.findall(text)) / len(text) * 1000.0
+        if density < punct_per_1k:
+            return ("run-on", "%.2f sentence ends per 1000 chars" % density)
+    return None
 
 
 def reasoning_repeat_coverage(text):

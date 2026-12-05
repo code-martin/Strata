@@ -217,6 +217,18 @@ struct Pending {
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
 };
+bool is_mtp_layer(int64_t trunk, const std::string& name) {
+    if (trunk < 0 || name.rfind("blk.", 0) != 0) return false;
+    return std::strtoll(name.c_str() + 4, nullptr, 10) >= trunk;
+}
+int64_t qwen4_trunk_layers(const strata::GgufFile& gguf) {
+    const auto* arch = gguf.get("general.architecture");
+    if (!arch || arch->s != "qwen4exp") return -1;
+    const auto* bc = gguf.get("qwen4exp.block_count");
+    const auto* mtp = gguf.get("qwen4exp.nextn_predict_layers");
+    if (!bc || !mtp || mtp->u == 0 || mtp->u >= bc->u) return -1;
+    return (int64_t) (bc->u - mtp->u);
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -224,9 +236,10 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            const int64_t trunk = qwen4_trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+                if (!is_mtp_layer(trunk, tensor.name) && eligible(tensor, include_ple_key) &&
+                    strata::kernels::native_mmvq_supported(tensor.type) && tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
         return true;
@@ -254,7 +267,9 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
+            const int64_t trunk = qwen4_trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors()) {
+                if (is_mtp_layer(trunk, tensor.name)) continue;
                 // STRATA_HC_Q8: `load` copies the GGUF's Q8_0 hyper-connection rows of its layers (and the final mixer's)
                 // to the card, one cudaMalloc each, and the pack's bf16 rows get a Q8_0 copy below: priced as `load` makes them
                 if (hc_q8_env() && hc_q8_name(tensor.name) && tensor.shape.size() == 2) {
@@ -435,8 +450,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
+            const int64_t trunk = qwen4_trunk_layers(gguf);
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
+                if (is_mtp_layer(trunk, tensor.name) || !eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
@@ -538,6 +554,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             }
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {
+                    if (is_mtp_layer(trunk, tensor.name)) continue;
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");

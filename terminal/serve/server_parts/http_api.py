@@ -330,7 +330,7 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
 
 
 SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+               "route_prior", "experimental_speed_projection")
 
 
 def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
@@ -405,9 +405,12 @@ def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False) -> dict:
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise ValueError("experimental_speed_projection: true or false")
+        elif key == "route_prior":
+            if not number or not 0 <= value <= 5:
+                raise ValueError("route_prior: 0..5")
         else:
             raise ValueError(f"unknown setting {key!r}")
-        out[key] = float(value) if key in ("temperature", "top_p") else value
+        out[key] = float(value) if key in ("temperature", "top_p", "route_prior") else value
     return out
 
 
@@ -574,7 +577,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
                 raise SystemExit(f"[strata] config sampling.strata_tune={value!r}: expected an object")
-            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus")}
+            out[key] = {k: v for k, v in value.items() if k in ("pcie_frac", "spec_min_p", "aux_cpus", "route_prior")}
+        elif key == "route_prior":
+            if not number or not 0 <= value <= 5:
+                raise SystemExit(f"[strata] config sampling.route_prior={value!r}: expected 0 <= route_prior <= 5")
+            out[key] = float(value)
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
@@ -614,7 +621,7 @@ def check_request_sampling(req) -> None:
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
-                         ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
+                         ("frequency_penalty", False), ("repetition_penalty", False), ("route_prior", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
         if value is None:

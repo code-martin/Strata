@@ -106,7 +106,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     build = qwen4_family.build_of_model_name(cfg.get("model_name"))
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
-    if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    if "--vision" in args and (not qwen4_family.vision_ready(build or ("UD-Q4_K_XL" if be == "cuda" else None), be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
@@ -134,7 +134,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal)
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
-    if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
+    if not qwen4_family.loop_ready(build or ("UD-Q4_K_XL" if str(backend).lower() == "cuda" else None), backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
         if loop or any(f in args for f in qwen4_family.ALL_LOOP_FLAGS):
             args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
             if announce:

@@ -1054,6 +1054,7 @@ struct Options {
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
+    float route_prior = -1.0f; ///< < 0: default from STRATA_ROUTE_PRIOR / card arch; >= 0: explicit bonus
     bool pcie_frac_auto = false;     ///< single-GPU serve (CUDA + HIP/gfx1100), no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
@@ -4225,6 +4226,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--route-prior") o.route_prior = (float) std::atof(next("--route-prior"));
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
@@ -5339,7 +5341,7 @@ int main(int argc, char** argv) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
-            o.native_shards = strata::gguf_split_paths(o.native_preset);
+            o.native_shards = strata::gguf_split_paths(o.native_preset, !o.ple_gguf.empty());
             // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
             // with a message that says so, before anything else about the file is judged
             {
@@ -5535,7 +5537,7 @@ int main(int argc, char** argv) {
     if (!o.native_head_gguf.empty()) {
         try {
             o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+                                                                         : strata::gguf_split_paths(o.native_head_gguf, !o.ple_gguf.empty());
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;
@@ -6094,10 +6096,6 @@ int main(int argc, char** argv) {
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
 #ifdef STRATA_WITH_LOOP
     if (!o.loop_adapter.empty()) {
-        if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
-            return 2;
-        }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string loop_sum, loop_err;
         strata::kernels::loop_adapter_set_coda(o.loop_coda);
@@ -8285,11 +8283,17 @@ int main(int argc, char** argv) {
     auto batch_max_t = [&]() -> int {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        if (batch_mtp && !batch_df2_wanted && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
-        return std::max(plain, group_rows);
+#if defined(STRATA_HAVE_DFLASH2)
+        const int df2_rows = (batch_df2_wanted && o.batch > 0)
+            ? std::min<int>((int) strata::kernels::kVerifyMaxT, o.batch * (1 + (int) strata::core::Dflash2Drafter::kDrafts)) : 0;
+#else
+        const int df2_rows = 0;
+#endif
+        return std::max(std::max(plain, group_rows), df2_rows);
     };
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -13697,6 +13701,12 @@ int main(int argc, char** argv) {
                     stage_ver_p(st, par).set_always_publish(true);
                 }
         }
+        if (o.route_prior >= 0.0f) {
+            for (int st = 0; st < n_stages; ++st) {
+                stage_ver(st).set_route_prior(o.route_prior);
+                if (pipe) stage_ver_p(st, 1).set_route_prior(o.route_prior);
+            }
+        }
         if (n_stages > 1) {
             // pipelined slot groups write their rows at hbase = group * rows-per-group, so with more than
             // kVerifyNarrowT slots in groups the hand-off holds one row per slot (otherwise kVerifyNarrowT, as before; a
@@ -17668,7 +17678,7 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            const int win_cap = (batch_mtp && !batch_df2) ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
@@ -19019,6 +19029,18 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (line.rfind("ROUTE_PRIOR ", 0) == 0 || line == "ROUTE_PRIOR") {
+                const float v = line == "ROUTE_PRIOR" ? (o.route_prior >= 0.0f ? o.route_prior : ver.route_prior()) : (float) std::atof(line.c_str() + 12);
+                o.route_prior = v;
+                for (int st = 0; st < n_stages; ++st) {
+                    stage_ver(st).set_route_prior(v);
+                    if (pipe) stage_ver_p(st, 1).set_route_prior(v);
+                }
+                std::fprintf(stderr, "strata serve: route_prior set to %.2f\n", (double) v);
+                std::printf("OK route_prior=%.2f\n", (double) v);
+                std::fflush(stdout);
+                continue;
+            }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
             // quiesces it): a round of the asynchronous tier that the batch windows left in flight lands first
             if (!adapt_tick(true)) {
@@ -19435,6 +19457,8 @@ int main(int argc, char** argv) {
             // embedding floats, so a picture encoded again with other bits still matches.  Absent: the embeddings' hash.
             std::vector<uint64_t> req_img_keys;
             bool req_pcie_set = false;   // the request names its own share (the measured one holds meanwhile)
+            float req_route_prior = -1.0f;
+            bool req_route_prior_set = false;
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
@@ -19492,6 +19516,7 @@ int main(int argc, char** argv) {
                     else if (key == "penalty_present") req_penalty_present = fv;
                     else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
+                    else if (key == "route_prior") { req_route_prior = std::max(0.0f, fv); req_route_prior_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
@@ -19513,6 +19538,13 @@ int main(int argc, char** argv) {
                 }
             }
             strata::prefill::Prefill::set_pipe_request(req_pipe);   // every request sets it: none carries over
+            if (req_route_prior_set || o.route_prior >= 0.0f) {
+                const float eff_rp = req_route_prior_set ? req_route_prior : o.route_prior;
+                for (int st = 0; st < n_stages; ++st) {
+                    stage_ver(st).set_route_prior(eff_rp);
+                    if (pipe) stage_ver_p(st, 1).set_route_prior(eff_rp);
+                }
+            }
 #ifdef STRATA_WITH_LOOP
             if (req_loop_passes_set) {
                 if (!req_la.loaded()) {
@@ -25215,6 +25247,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (o.route_prior >= 0.0f) ver.set_route_prior(o.route_prior);
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());

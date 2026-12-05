@@ -557,6 +557,80 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+        expand_qwen4_merged();
+    }
+
+    // Virtual zero-copy split of llama.cpp's fused qwen4exp tensors (attn_qkv_gate, ssm_beta_alpha,
+    // hc_attn_down_inject, hc_ffn_down_inject) so published Unsloth GGUFs load directly without qwen4_split_gguf.py.
+    void expand_qwen4_merged() {
+        const MetaValue* arch = get("general.architecture");
+        if (!arch || arch->s != "qwen4exp") return;
+        const MetaValue* v_bc = get("qwen4exp.block_count");
+        const MetaValue* v_st = get("qwen4exp.ssm.state_size");
+        const MetaValue* v_gr = get("qwen4exp.ssm.group_count");
+        const MetaValue* v_in = get("qwen4exp.ssm.inner_size");
+        const MetaValue* v_hc = get("qwen4exp.hyper_connection.count");
+        const MetaValue* v_lr = get("qwen4exp.hyper_connection.low_rank");
+        if (!v_bc || !v_st || !v_gr || !v_in || !v_hc || !v_lr) return;
+        const uint64_t n_mtp = get("qwen4exp.nextn_predict_layers") ? get("qwen4exp.nextn_predict_layers")->u : 0;
+        const uint64_t trunk = v_bc->u > n_mtp ? v_bc->u - n_mtp : v_bc->u;
+        const uint64_t qkv_w = 2 * v_st->u * v_gr->u + v_in->u;
+        const uint64_t gate_w = v_in->u;
+        const uint64_t beta_w = v_in->u / v_st->u;
+        const uint64_t lr = v_lr->u;
+        const uint64_t hc = v_hc->u;
+
+        bool any = false;
+        for (const auto& t : tensors_) {
+            if (t.name.ends_with(".attn_qkv_gate.weight") || t.name.ends_with(".ssm_beta_alpha.weight") ||
+                t.name.ends_with(".hc_attn_down_inject.weight") || t.name.ends_with(".hc_ffn_down_inject.weight")) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + (size_t) trunk * 4);
+        for (auto& t : tensors_) {
+            const char* n1 = nullptr;
+            const char* n2 = nullptr;
+            uint64_t r1 = 0, r2 = 0;
+            size_t suf_len = 0;
+            if (t.name.rfind("blk.", 0) == 0 && t.shape.size() == 2) {
+                const uint64_t l = (uint64_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
+                if (l < trunk) {
+                    if (t.name.ends_with(".attn_qkv_gate.weight")) {
+                        n1 = ".attn_qkv.weight"; n2 = ".attn_gate.weight"; r1 = qkv_w; r2 = gate_w; suf_len = 21;
+                    } else if (t.name.ends_with(".ssm_beta_alpha.weight")) {
+                        n1 = ".ssm_beta.weight"; n2 = ".ssm_alpha.weight"; r1 = beta_w; r2 = beta_w; suf_len = 22;
+                    } else if (t.name.ends_with(".hc_attn_down_inject.weight")) {
+                        n1 = ".hc_attn_down.weight"; n2 = ".hc_attn_inject.weight"; r1 = lr; r2 = hc; suf_len = 27;
+                    } else if (t.name.ends_with(".hc_ffn_down_inject.weight")) {
+                        n1 = ".hc_ffn_down.weight"; n2 = ".hc_ffn_inject.weight"; r1 = lr; r2 = hc; suf_len = 26;
+                    }
+                }
+            }
+            if (n1 && t.shape[1] == r1 + r2) {
+                int be = 0, bb = 0;
+                if (block_geometry(t.type, be, bb) && t.shape[0] % (uint64_t) be == 0) {
+                    const uint64_t row_bytes = (t.shape[0] / (uint64_t) be) * (uint64_t) bb;
+                    const std::string prefix = t.name.substr(0, t.name.size() - suf_len);
+                    TensorInfo a = t;
+                    a.name = prefix + n1;
+                    a.shape[1] = r1;
+                    TensorInfo b = t;
+                    b.name = prefix + n2;
+                    b.shape[1] = r2;
+                    b.offset = t.offset + r1 * row_bytes;
+                    out.push_back(std::move(a));
+                    out.push_back(std::move(b));
+                    continue;
+                }
+            }
+            out.push_back(std::move(t));
+        }
+        tensors_ = std::move(out);
     }
 
     std::string path_;
@@ -649,7 +723,8 @@ private:
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");
         if (n == 1) {
-            if (count0 && count0->u > 1)
+            const MetaValue* arch0 = shards_[0]->get("general.architecture");
+            if (count0 && count0->u > 1 && !(count0->u == 2 && arch0 && arch0->s == "qwen4exp"))
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
                                          ", but it was opened as a whole model");
             return;

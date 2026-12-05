@@ -101,6 +101,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOP_HISTORY_WORDS,
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
+    HYPHEN_CHAIN_CHARS,
+    DEGENERACY_PUNCT_PER_1K,
     LOW_EFFORT,
     PAR_COUNTERS,
     PICTURE_FORMATS,
@@ -122,6 +124,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     fit_floor,
     focused_recovery_prompt,
     listen_problem,
+    reasoning_degeneracy,
     reasoning_repeat_coverage,
     rttime_limit_note,
     write_temporary,
@@ -1618,6 +1621,11 @@ class StrataEngine:
                 if sampling.get(KEEP_CKPT_KEY) is True:     # (the server sets it, only for an engine that says ckpt_key=1)
                     keys += " ckpt=0"
             return keys
+        rp_val = sampling.get("route_prior")
+        if rp_val is None and isinstance(sampling.get("strata_tune"), dict):
+            rp_val = sampling["strata_tune"].get("route_prior")
+        if rp_val is not None and isinstance(rp_val, (int, float)) and not isinstance(rp_val, bool) and float(rp_val) >= 0.0:
+            keys += f" route_prior={float(rp_val)!r}"
         # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
@@ -4682,6 +4690,9 @@ class Service:
         self.vision_no_shrink_said = False
         self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
         self.reasoning_loop_recovery = False
+        self.hyphen_chain_chars = HYPHEN_CHAIN_CHARS     # #5218: a reasoning run-on this long is a loop (0: off)
+        self.reasoning_degeneracy = "off"                # #5218: off | report (log only) | wrap (close the thinking)
+        self.degeneracy_punct_per_1k = DEGENERACY_PUNCT_PER_1K
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
@@ -6537,7 +6548,7 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        looped, next_loop_check, deg_logged = False, LOOP_CHECK_EVERY, False       # #728 / #5218
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -6737,7 +6748,8 @@ class Service:
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                    if ((self.reasoning_loop_recovery or self.reasoning_degeneracy != "off")
+                                            and ev.kind == "reasoning"):
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
@@ -6750,12 +6762,24 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                if ((self.reasoning_loop_recovery or self.reasoning_degeneracy != "off")
+                                        and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
                                     next_loop_check = n + LOOP_CHECK_EVERY
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
+                                    sig = reasoning_degeneracy(reasoning_text, self.hyphen_chain_chars,
+                                                               self.degeneracy_punct_per_1k)
+                                    if sig:
+                                        if not deg_logged:
+                                            deg_logged = True
+                                            print("[strata] reasoning looks degenerate (%s: %s) at %d output tokens; "
+                                                  "reasoning_degeneracy=%s" % (sig[0], sig[1], n,
+                                                                                self.reasoning_degeneracy), flush=True)
+                                        if self.reasoning_degeneracy == "wrap":
+                                            wrap = True
+                                            break
+                                    if self.reasoning_loop_recovery and repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
@@ -8198,6 +8222,10 @@ def make_handler(svc: Service):
                         cfg = None
                     self._json(*expert_heat.view(cfg))
                 return
+            if path in ("/v1/route_prior", "/route_prior"):
+                if self._authorized():
+                    self._json(200, {"route_prior": svc.shared.get("route_prior", 0.0)})
+                return
             if path == "/settings":
                 if self._authorized():
                     self._json(200, {"shared": bool(svc.shared), "defaults": svc.shared})
@@ -8338,6 +8366,29 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+                return
+            if path in ("/v1/route_prior", "/route_prior"):
+                body = self._body()
+                try:
+                    data = json.loads(body or b"{}")
+                    val = float(data.get("route_prior", 0.0))
+                    if not (0.0 <= val <= 5.0):
+                        raise ValueError("route_prior: 0..5")
+                    svc.shared["route_prior"] = val
+                    eng = getattr(svc, "engine", None)
+                    if eng and getattr(eng, "proc", None) and eng.proc.stdin and eng.alive():
+                        try:
+                            eng.proc.stdin.write(f"ROUTE_PRIOR {val}\n")
+                            eng.proc.stdin.flush()
+                            try:
+                                eng.lines.get(timeout=2.0)
+                            except queue.Empty:
+                                pass
+                        except Exception:
+                            pass
+                    self._json(200, {"status": "ok", "route_prior": val})
+                except Exception as ex:
+                    self._json(400, {"error": {"message": str(ex)}})
                 return
             if path == "/settings":
                 self._settings()
@@ -8726,6 +8777,18 @@ def make_handler(svc: Service):
                                                          'or {"defaults": null} to clear them'}})
                     return
                 shared = svc.set_shared(req["defaults"])
+                if "route_prior" in shared:
+                    eng = getattr(svc, "engine", None)
+                    if eng and getattr(eng, "proc", None) and eng.proc.stdin and eng.alive():
+                        try:
+                            eng.proc.stdin.write(f"ROUTE_PRIOR {shared['route_prior']}\n")
+                            eng.proc.stdin.flush()
+                            try:
+                                eng.lines.get(timeout=2.0)
+                            except queue.Empty:
+                                pass
+                        except Exception:
+                            pass
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
@@ -8876,10 +8939,13 @@ def make_handler(svc: Service):
                     raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
                                      f"(0..{n_vocab - 1})")
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
+            # Enable configured MCP tools by default when the request didn't opt out (strata_mcp=false)
+            # and didn't pass its own tools / structured validator / forced tool_choice.
+            use_mcp = (svc.mcp is not None and req.get("strata_mcp") is not False and
+                       (req.get("strata_mcp") is True or (not tools and validator is None and not force)))
             own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
             if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                if req.get("strata_mcp") is True and not self._own_page("MCP tools can be used"):
                     return
                 svc.mcp.wait(10)                                  # servers still starting (only right after start)
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
@@ -10422,6 +10488,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
+    hc = cfg.get("hyphen_chain_chars", HYPHEN_CHAIN_CHARS)
+    if isinstance(hc, bool) or not isinstance(hc, int) or hc < 0:
+        raise SystemExit(f'[strata] config "hyphen_chain_chars" must be a whole number >= 0, got {hc!r}')
+    svc.hyphen_chain_chars = hc
+    deg = cfg.get("reasoning_degeneracy", "off")
+    if deg not in ("off", "report", "wrap"):
+        raise SystemExit(f'[strata] config "reasoning_degeneracy" must be "off", "report" or "wrap", got {deg!r}')
+    svc.reasoning_degeneracy = deg
+    dp = cfg.get("degeneracy_punct_per_1k", DEGENERACY_PUNCT_PER_1K)
+    if isinstance(dp, bool) or not isinstance(dp, (int, float)) or dp < 0:
+        raise SystemExit(f'[strata] config "degeneracy_punct_per_1k" must be a number >= 0, got {dp!r}')
+    svc.degeneracy_punct_per_1k = float(dp)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     if a.engine == "strata" and groups:                 # replicas: every card of every group

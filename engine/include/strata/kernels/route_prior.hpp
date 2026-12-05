@@ -12,4 +12,8 @@ namespace strata::kernels {
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                        int n_tok, void* stream);
 
+/// Same residency-biased routing for 256-expert top-8 models (e.g. Qwen4-35B-A3B).
+void route_prior_top8_256(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
+                          int n_tok, void* stream);
+
 }  // namespace strata::kernels

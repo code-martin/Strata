@@ -153,13 +153,43 @@ class Model:
             total = int(m.group(2))
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
                      for i in range(1, total + 1)]
-        missing = [str(p) for p in paths if not p.is_file()]
+        missing = [p for p in paths if not p.is_file()]
         if missing:
-            raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(missing))
+            # Allow shard 1 alone for 2-shard qwen4exp Unsloth GGUFs when shard 2 (shared PLE) is supplied separately.
+            if len(paths) == 2 and len(missing) == 1 and missing[0] == paths[1] and paths[0].is_file():
+                g0 = G.GGUFFile(paths[0])
+                if g0.metadata.get("general.architecture") == "qwen4exp":
+                    paths = [paths[0]]
+                    missing = []
+        if missing:
+            raise FileNotFoundError("missing model shards (wait for the download): " + ", ".join(str(p) for p in missing))
         self.paths = paths
         self.files = [G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
         check_split(self.files)
+        meta0 = self.files[0].metadata
+        q4_splits = {}
+        q4_trunk = None
+        if meta0.get("general.architecture") == "qwen4exp":
+            bc = int(meta0.get("qwen4exp.block_count", 0) or 0)
+            n_mtp = int(meta0.get("qwen4exp.nextn_predict_layers", 0) or 0)
+            q4_trunk = bc - n_mtp if (bc > 0 and n_mtp > 0) else bc
+            st = int(meta0.get("qwen4exp.ssm.state_size", 0) or 0)
+            gr = int(meta0.get("qwen4exp.ssm.group_count", 0) or 0)
+            inn = int(meta0.get("qwen4exp.ssm.inner_size", 0) or 0)
+            hc = int(meta0.get("qwen4exp.hyper_connection.count", 0) or 0)
+            lr = int(meta0.get("qwen4exp.hyper_connection.low_rank", 0) or 0)
+            if st and gr and inn and hc and lr and q4_trunk:
+                qkv_w = 2 * st * gr + inn
+                gate_w = inn
+                beta_w = inn // st
+                for l in range(q4_trunk):
+                    b = f"blk.{l}."
+                    q4_splits[b + "attn_qkv_gate.weight"] = [(b + "attn_qkv.weight", 0, qkv_w), (b + "attn_gate.weight", qkv_w, qkv_w + gate_w)]
+                    q4_splits[b + "ssm_beta_alpha.weight"] = [(b + "ssm_beta.weight", 0, beta_w), (b + "ssm_alpha.weight", beta_w, 2 * beta_w)]
+                    q4_splits[b + "hc_attn_down_inject.weight"] = [(b + "hc_attn_down.weight", 0, lr), (b + "hc_attn_inject.weight", lr, lr + hc)]
+                    q4_splits[b + "hc_ffn_down_inject.weight"] = [(b + "hc_ffn_down.weight", 0, lr), (b + "hc_ffn_inject.weight", lr, lr + hc)]
+        self.q4_trunk = q4_trunk
         self.where = {}
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
@@ -167,6 +197,17 @@ class Model:
                 size = t.expected_bytes()
                 if size is None or g.data_start + t.offset + size > mm.size:
                     raise ValueError(f"{p.name}: unsupported or truncated tensor {t.name}")
+                parts = q4_splits.get(t.name)
+                if parts is not None and len(t.shape) == 2 and int(t.shape[1]) == parts[-1][2]:
+                    row_bytes = size // int(t.shape[1])
+                    for pname, r0, r1 in parts:
+                        pt = G.TensorInfo(name=pname, shape=[int(t.shape[0]), r1 - r0],
+                                          type_id=t.type_id, type_name=t.type_name,
+                                          offset=t.offset + r0 * row_bytes)
+                        if pt.name in self.where:
+                            raise ValueError(f"{p.name}: duplicate tensor {pt.name}")
+                        self.where[pt.name] = (g, pt, mm, p)
+                    continue
                 if t.name in self.where:
                     raise ValueError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, mm, p)
@@ -183,7 +224,8 @@ def check_split(files) -> None:
     n = len(files)
     meta0 = files[0].metadata
     if n == 1:
-        if int(meta0.get("split.count", 1)) > 1:
+        if int(meta0.get("split.count", 1)) > 1 and not (
+                int(meta0.get("split.count", 1)) == 2 and meta0.get("general.architecture") == "qwen4exp"):
             raise ValueError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                              "-00001-of-0000N.gguf to find the others by")
         return
@@ -279,14 +321,17 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
-        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
-              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
-        return 1
     todo, problems = [], []
+    trunk = getattr(model, "q4_trunk", None)
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if trunk and name.startswith("blk."):
+            try:
+                if int(name.split(".")[1]) >= trunk:
+                    continue
+            except ValueError:
+                pass
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
