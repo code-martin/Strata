@@ -1,6 +1,8 @@
 # Strata — Language-Adaptive PLE & Qwen4-35B-A3B Fork
 
 > **Upstream Project:** This repository is a fork of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** — the original open-source local inference engine. All core architecture, CUDA/HIP/Metal/SYCL backends, speculative drafting, and UI belong to the upstream [Strata](https://github.com/Niko1221/Strata) project.
+>
+> **Ready PLE Pack (HuggingFace):** **[A-not-the/Qwen4-35B-A3B-Strata-PLE-Pack](https://huggingface.co/A-not-the/Qwen4-35B-A3B-Strata-PLE-Pack)** — 8 ready language masks & bundles (`code`, `en`, `ru`, `de`, `fr`, `es`, `ja`, `zh`), 4 foreign-script filters, F16 abliteration control vector (`157.8 KB`), and ready serve configs.
 
 ---
 
@@ -94,6 +96,7 @@ Multilingual MoE models (including Qwen4) occasionally emit stray cross-script t
 
 ## 4. Additional Engine Additions
 
+- **F16 Control Vectors + Smooth Fractional Scale (`0..100%`)** (`engine/src/kernels/cuda/cvec.cu`, `engine/src/prefill/kernels.cu`, `engine/src/program/generate.cpp`, `terminal/serve/`) — loads F16 control vectors (`qwen4-35b-a3b-cvec-f16.gguf`, `157.8 KB`), applies smooth `cvec=0.00..1.00` scaling for both `project` and `add` modes without rebuilding CUDA graphs, isolates KV/conversation cache per scale step, and exposes `experimental_speed_projection` (`0..1` or `0..100`) in the OpenAI API and a `0%..100%` slider in the Web UI.
 - **Native CUDA `IQ2_XXS` / `IQ2_XS` / `IQ2_S` down-kernel unlock** (`engine/src/kernels/cuda/iq_kernels.cu`, ported from [`alesha-pro/Strata`](https://github.com/alesha-pro/Strata) commit `85ad041e1`) — enables **ISTA-DASLab `GSQ-RCO`** mixed-precision GGUFs (`IQ3_S`, `IQ3_XXS`, `Q2_K_XL`, `IQ2_S`) natively on Strata.
 - **DFlash2 + `STRATA_HC_BF16TC=1` (#8159) + `reasoning_degeneracy: "wrap"` (#5218)** + wide `STRATA_WINDOW_MAX_T=16` batched decode.
 - **Dynamic `route_prior`** and Looped + `--batch` support + Web UI controls.
@@ -182,5 +185,6 @@ On the first run, Strata builds and caches `<ple_shard2_stem>.aple` next to the 
 ## 7. Upstream & Credits
 
 - **Original Strata Engine:** **[https://github.com/Niko1221/Strata](https://github.com/Niko1221/Strata)**
+- **Ready PLE Masks, Bundles, Script Filters & F16 Control Vector:** **[A-not-the/Qwen4-35B-A3B-Strata-PLE-Pack](https://huggingface.co/A-not-the/Qwen4-35B-A3B-Strata-PLE-Pack)**
 - **GSQ-RCO Quants:** [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
 - **`IQ2_XXS` / `IQ2_XS` / `IQ2_S` CUDA unlock:** ported from [alesha-pro/Strata](https://github.com/alesha-pro/Strata) (`85ad041e1`)
